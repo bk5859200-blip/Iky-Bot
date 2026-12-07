@@ -1,0 +1,417 @@
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
+import '../models/chat_message.dart';
+import '../models/conversation_summary.dart';
+import '../services/gemini_agent_service.dart';
+import '../services/local_db_service.dart';
+import '../services/voice_service.dart';
+import 'task_provider.dart';
+
+class ChatProvider extends ChangeNotifier {
+  static const String _prefConvKey = 'iky_active_conversation_id';
+
+  final LocalDbService _db;
+  final GeminiAgentService _agent;
+  final VoiceService _voiceService;
+  final TaskProvider _taskProvider;
+  final _uuid = const Uuid();
+  final bool _skipPlatformInit;
+  String Function()? getUserName;
+
+  final List<ChatMessage> _messages = [];
+  List<ConversationSummary> _conversations = [];
+  bool _isLoading = false;
+  bool _isStreaming = false;
+  bool _isInitializing = true;
+  String? _conversationId;
+
+  List<ChatMessage> get messages => List.unmodifiable(_messages);
+  List<ConversationSummary> get conversations => List.unmodifiable(_conversations);
+  bool get isLoading => _isLoading;
+  bool get isStreaming => _isStreaming;
+  bool get isInitializing => _isInitializing;
+  String? get conversationId => _conversationId;
+
+  ChatProvider({
+    required LocalDbService db,
+    required GeminiAgentService agent,
+    required VoiceService voiceService,
+    required TaskProvider taskProvider,
+    this.getUserName,
+    bool skipPlatformInit = false,
+  }) : _db = db,
+        _agent = agent,
+        _voiceService = voiceService,
+        _taskProvider = taskProvider,
+        _skipPlatformInit = skipPlatformInit {
+    if (skipPlatformInit) {
+      _isInitializing = false;
+      _addWelcomeGreeting();
+    } else {
+      initialize();
+    }
+  }
+
+  Future<void> initialize() async {
+    _isInitializing = true;
+    notifyListeners();
+
+    try {
+      String? savedId;
+      if (!_skipPlatformInit) {
+        final prefs = await SharedPreferences.getInstance();
+        savedId = prefs.getString(_prefConvKey);
+      }
+
+      _conversations = await _db.listConversations();
+
+      if (savedId != null && _conversations.any((c) => c.id == savedId)) {
+        _conversationId = savedId;
+      } else if (_conversations.isNotEmpty) {
+        _conversationId = _conversations.first.id;
+        await _persistActiveId(_conversationId!);
+      }
+
+      if (_conversationId != null) {
+        final history = await _db.getConversationMessages(_conversationId!);
+        _messages.clear();
+        if (history.isNotEmpty) {
+          _messages.addAll(history);
+        } else {
+          _addWelcomeGreeting();
+        }
+      } else {
+        _addWelcomeGreeting();
+      }
+    } catch (_) {
+      if (_messages.isEmpty) _addWelcomeGreeting();
+    } finally {
+      _isInitializing = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _persistActiveId(String id) async {
+    if (_skipPlatformInit) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefConvKey, id);
+    } catch (_) {}
+  }
+
+  String _safeName() => (getUserName?.call() ?? '').trim();
+
+  String _welcomeText() {
+    final n = _safeName();
+    return n.isNotEmpty
+        ? "Hey $n, I'm here. Ask me about your schedule, tasks, unread emails, or anything else you need."
+        : "Hi, I'm Iky. Ask me about your schedule, tasks, unread emails, or anything else you need.";
+  }
+
+  void _addWelcomeGreeting() {
+    _messages.add(
+      ChatMessage(
+        id: 'welcome_1',
+        text: _welcomeText(),
+        isUser: false,
+        timestamp: DateTime.now(),
+      ),
+    );
+  }
+
+  void refreshGreetingIfApplicable() {
+    if (_messages.length == 1 && _messages.first.id == 'welcome_1') {
+      _messages[0] = ChatMessage(
+        id: 'welcome_1',
+        text: _welcomeText(),
+        isUser: false,
+        timestamp: _messages.first.timestamp,
+      );
+      notifyListeners();
+    }
+  }
+
+  Future<void> refreshConversations() async {
+    _conversations = await _db.listConversations();
+    notifyListeners();
+  }
+
+  Future<void> selectConversation(String convId) async {
+    _conversationId = convId;
+    _isLoading = true;
+    notifyListeners();
+
+    try {
+      await _persistActiveId(convId);
+      final history = await _db.getConversationMessages(convId);
+      _messages.clear();
+      if (history.isNotEmpty) {
+        _messages.addAll(history);
+      } else {
+        _addWelcomeGreeting();
+      }
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> startNewChat() async {
+    _isLoading = true;
+    notifyListeners();
+
+    try {
+      final created = await _db.createConversation(title: 'New Chat');
+      _conversationId = created.id;
+      await _persistActiveId(created.id);
+      _messages.clear();
+      _addWelcomeGreeting();
+      await refreshConversations();
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> deleteConversation(String convId) async {
+    await _db.deleteConversation(convId);
+    _conversations.removeWhere((c) => c.id == convId);
+
+    if (_conversationId == convId) {
+      if (_conversations.isNotEmpty) {
+        await selectConversation(_conversations.first.id);
+      } else {
+        _conversationId = null;
+        if (!_skipPlatformInit) {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.remove(_prefConvKey);
+        }
+        _messages.clear();
+        _addWelcomeGreeting();
+      }
+    }
+    notifyListeners();
+  }
+
+  Future<void> clearAllChats() async {
+    final ids = _conversations.map((c) => c.id).toList();
+    for (final id in ids) {
+      await _db.deleteConversation(id);
+    }
+    _conversations = [];
+    _conversationId = null;
+    if (!_skipPlatformInit) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove(_prefConvKey);
+      } catch (_) {}
+    }
+    _messages.clear();
+    _addWelcomeGreeting();
+    notifyListeners();
+  }
+
+  Future<void> sendMessage(String text, {bool isVoice = false}) async {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return;
+
+    final userMsg = ChatMessage(
+      id: _uuid.v4(),
+      text: trimmed,
+      isUser: true,
+      timestamp: DateTime.now(),
+      isVoice: isVoice,
+    );
+
+    _messages.add(userMsg);
+    _isLoading = true;
+    _isStreaming = false;
+    notifyListeners();
+
+    final botId = _uuid.v4();
+    int? botIndex;
+    final tokenBuf = StringBuffer();
+    int spokenCursor = 0;
+    final shouldSpeak = _voiceService.readUpdatesAloud || isVoice;
+
+    try {
+      final convId = await _db.ensureConversation(_conversationId);
+      if (_conversationId != convId) {
+        _conversationId = convId;
+        await _persistActiveId(convId);
+      }
+
+      final priorHistory = _messages
+          .where((m) => m.id != userMsg.id && m.id != 'welcome_1')
+          .toList();
+
+      await _db.addMessage(conversationId: convId, message: userMsg);
+
+      AgentResponse? finalResponse;
+      bool resetVoiceQueue = true;
+
+      await for (final ev in _agent.streamMessage(
+        userMessage: trimmed,
+        history: priorHistory,
+      )) {
+        if (ev.tokenDelta != null && ev.tokenDelta!.isNotEmpty) {
+          tokenBuf.write(ev.tokenDelta);
+          _isLoading = false;
+          _isStreaming = true;
+
+          final streamingMsg = ChatMessage(
+            id: botId,
+            text: tokenBuf.toString(),
+            isUser: false,
+            timestamp: DateTime.now(),
+          );
+          if (botIndex == null) {
+            _messages.add(streamingMsg);
+            botIndex = _messages.length - 1;
+          } else {
+            _messages[botIndex] = streamingMsg;
+          }
+          notifyListeners();
+
+          // Stream finished sentences straight into ElevenLabs audio playback!
+          if (shouldSpeak) {
+            final soFar = tokenBuf.toString();
+            final remaining = soFar.substring(spokenCursor);
+            final endMatch = RegExp(r'[.!?](?:\s|$)').firstMatch(remaining);
+            if (endMatch != null) {
+              final sentence = remaining.substring(0, endMatch.end).trim();
+              spokenCursor += endMatch.end;
+              if (sentence.isNotEmpty) {
+                unawaited(_voiceService.enqueueSentences(
+                  [sentence],
+                  resetQueue: resetVoiceQueue,
+                ));
+                resetVoiceQueue = false;
+              }
+            }
+          }
+        }
+        if (ev.finalResponse != null) {
+          finalResponse = ev.finalResponse;
+        }
+      }
+
+      final n = _safeName();
+      final who = n.isNotEmpty ? ', $n' : '';
+      final replyText = finalResponse?.reply ?? tokenBuf.toString().trim();
+      final botMsg = ChatMessage(
+        id: botId,
+        text: replyText.isNotEmpty
+            ? replyText
+            : "Sorry$who — I didn't quite catch that.",
+        isUser: false,
+        timestamp: DateTime.now(),
+        confirmation: finalResponse?.confirmation,
+      );
+
+      if (botIndex == null) {
+        _messages.add(botMsg);
+      } else {
+        _messages[botIndex] = botMsg;
+      }
+
+      await _db.addMessage(conversationId: convId, message: botMsg);
+
+      if (finalResponse?.tasksModified == true) {
+        await _taskProvider.loadTasks();
+      }
+      await refreshConversations();
+
+      if (shouldSpeak && botMsg.text.isNotEmpty) {
+        final leftover = botMsg.text.length > spokenCursor
+            ? botMsg.text.substring(spokenCursor).trim()
+            : '';
+        if (resetVoiceQueue) {
+          unawaited(_voiceService.speak(botMsg.text));
+        } else if (leftover.isNotEmpty) {
+          unawaited(_voiceService.enqueueSentences(
+            VoiceService.splitSentences(VoiceService.prepareForSpeech(leftover)),
+            resetQueue: false,
+          ));
+        }
+      }
+    } catch (_) {
+      final n = _safeName();
+      final who = n.isNotEmpty ? ', $n' : '';
+      final errMsg = ChatMessage(
+        id: botId,
+        text: 'Something went wrong — please try again in a moment$who.',
+        isUser: false,
+        timestamp: DateTime.now(),
+      );
+      if (botIndex == null) {
+        _messages.add(errMsg);
+      } else {
+        _messages[botIndex] = errMsg;
+      }
+    } finally {
+      _isLoading = false;
+      _isStreaming = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> resolveConfirmation(
+    String messageId,
+    String actionId,
+    bool confirm,
+  ) async {
+    _isLoading = true;
+    notifyListeners();
+
+    try {
+      final res = await _agent.resolveConfirmation(
+        actionId: actionId,
+        confirm: confirm,
+      );
+
+      final msgIdx = _messages.indexWhere((m) => m.id == messageId);
+      if (msgIdx != -1 && _messages[msgIdx].confirmation != null) {
+        final orig = _messages[msgIdx].confirmation!;
+        final updatedConf = ActionConfirmation(
+          actionId: orig.actionId,
+          actionType: orig.actionType,
+          title: orig.title,
+          summary: orig.summary,
+          payload: orig.payload,
+          isConfirmed: confirm,
+          isCancelled: !confirm,
+        );
+        final prev = _messages[msgIdx];
+        _messages[msgIdx] = ChatMessage(
+          id: prev.id,
+          text: prev.text,
+          isUser: prev.isUser,
+          timestamp: prev.timestamp,
+          confirmation: updatedConf,
+          isVoice: prev.isVoice,
+        );
+        await _db.updateMessageConfirmation(messageId, updatedConf);
+      }
+
+      final followUp = ChatMessage(
+        id: _uuid.v4(),
+        text: (res['message'] ?? (confirm ? 'Done.' : 'Cancelled.')).toString(),
+        isUser: false,
+        timestamp: DateTime.now(),
+      );
+      _messages.add(followUp);
+      if (_conversationId != null) {
+        await _db.addMessage(conversationId: _conversationId!, message: followUp);
+      }
+      if (res['tasks_modified'] == true) {
+        await _taskProvider.loadTasks();
+      }
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
+  }
+}

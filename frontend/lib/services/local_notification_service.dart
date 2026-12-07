@@ -1,0 +1,538 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:timezone/data/latest_all.dart' as tz_data;
+import 'package:timezone/timezone.dart' as tz;
+import '../models/scheduled_task.dart';
+import '../utils/time_formatter.dart';
+import 'alarm_audio_service.dart';
+import 'voice_service.dart';
+
+class LocalNotificationService extends ChangeNotifier {
+  static const String channelId = 'iky_reminders';
+  static const String channelName = 'Iky Reminders & Briefings';
+  static const String channelDesc =
+      'Scheduled task reminders, morning briefings, and email alerts.';
+
+  final FlutterLocalNotificationsPlugin? _plugin;
+  final bool _skipPlatformInit;
+
+  bool _initialized = false;
+  int _scheduledCount = 0;
+  DateTime? _lastSyncedAt;
+  String _statusMessage = 'Preparing reminders...';
+  bool _notificationsGranted = false;
+  bool _exactAlarmsGranted = false;
+  bool _batteryOptIgnored = false;
+  bool _microphoneGranted = false;
+  bool _calendarGranted = false;
+  void Function(String? payload)? onNotificationTap;
+
+  bool get initialized => _initialized;
+  int get scheduledCount => _scheduledCount;
+  DateTime? get lastSyncedAt => _lastSyncedAt;
+  String get statusMessage => _statusMessage;
+  bool get notificationsGranted => _notificationsGranted;
+  bool get exactAlarmsGranted => _exactAlarmsGranted;
+  bool get batteryOptIgnored => _batteryOptIgnored;
+  bool get microphoneGranted => _microphoneGranted;
+  bool get calendarGranted => _calendarGranted;
+
+  LocalNotificationService({bool skipPlatformInit = false})
+      : _skipPlatformInit = skipPlatformInit,
+        _plugin = (skipPlatformInit || kIsWeb)
+            ? null
+            : FlutterLocalNotificationsPlugin();
+
+  Future<void> initialize({bool requestPermissions = true}) async {
+    if (_skipPlatformInit) {
+      _statusMessage = 'Reminders ready';
+      return;
+    }
+    if (kIsWeb || _plugin == null) {
+      _statusMessage = 'Reminders require Android';
+      notifyListeners();
+      return;
+    }
+
+    try {
+      tz_data.initializeTimeZones();
+      _configureLocalTimezone();
+
+      const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
+      const initSettings = InitializationSettings(android: androidInit);
+
+      await _plugin!.initialize(
+        initSettings,
+        onDidReceiveNotificationResponse: (NotificationResponse response) {
+          onNotificationTap?.call(response.payload);
+        },
+      );
+
+      final androidImpl = _plugin!.resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
+      await androidImpl?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          channelId,
+          channelName,
+          description: channelDesc,
+          importance: Importance.max,
+        ),
+      );
+
+      await AlarmAudioService.initialize();
+
+      if (requestPermissions) {
+        await requestAllFriendlyPermissions();
+      } else {
+        await refreshPermissionStatus();
+      }
+
+      _initialized = true;
+      _statusMessage = _notificationsGranted
+          ? 'Reminders & spoken alerts active'
+          : 'Allow notifications so reminders reach you on time';
+    } catch (_) {
+      _initialized = false;
+      _statusMessage = 'Could not initialize reminders';
+    }
+    notifyListeners();
+  }
+
+  Future<void> refreshPermissionStatus() async {
+    if (_skipPlatformInit || kIsWeb) return;
+    try {
+      _notificationsGranted = await Permission.notification.isGranted;
+      _exactAlarmsGranted = await Permission.scheduleExactAlarm.isGranted;
+      _batteryOptIgnored =
+          await Permission.ignoreBatteryOptimizations.isGranted;
+      _microphoneGranted = await Permission.microphone.isGranted;
+      _calendarGranted = await Permission.calendarFullAccess.isGranted ||
+          await Permission.calendarWriteOnly.isGranted;
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  Future<void> requestSinglePermission(Permission perm) async {
+    if (_skipPlatformInit || kIsWeb) return;
+    try {
+      await perm.request();
+      await refreshPermissionStatus();
+    } catch (_) {}
+  }
+
+  Future<void> requestAllFriendlyPermissions() async {
+    if (_skipPlatformInit || kIsWeb) return;
+    try {
+      await Permission.notification.request();
+      await Permission.microphone.request();
+      await Permission.calendarFullAccess.request();
+      if (!(await Permission.scheduleExactAlarm.isGranted)) {
+        await Permission.scheduleExactAlarm.request();
+      }
+      if (!(await Permission.ignoreBatteryOptimizations.isGranted)) {
+        await Permission.ignoreBatteryOptimizations.request();
+      }
+      await refreshPermissionStatus();
+    } catch (_) {}
+  }
+
+  void _configureLocalTimezone() {
+    try {
+      final offsetMs = DateTime.now().timeZoneOffset.inMilliseconds;
+      for (final loc in tz.timeZoneDatabase.locations.values) {
+        if (loc.currentTimeZone.offset == offsetMs) {
+          tz.setLocalLocation(loc);
+          return;
+        }
+      }
+      tz.setLocalLocation(tz.UTC);
+    } catch (_) {
+      tz.setLocalLocation(tz.UTC);
+    }
+  }
+
+  NotificationDetails _defaultDetails() {
+    return const NotificationDetails(
+      android: AndroidNotificationDetails(
+        channelId,
+        channelName,
+        channelDescription: channelDesc,
+        importance: Importance.max,
+        priority: Priority.high,
+        ticker: 'Iky reminder',
+      ),
+    );
+  }
+
+  Future<bool> showNow({
+    required int id,
+    required String title,
+    required String body,
+    String? payload,
+  }) async {
+    if (!_initialized || _plugin == null) return false;
+    try {
+      final notifId = 100000 + (id.abs() % 890000);
+      await _plugin!.show(
+        notifId,
+        title,
+        body,
+        _defaultDetails(),
+        payload: payload,
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static String buildReminderSpeech({
+    required String title,
+    String? spokenName,
+  }) {
+    final cleanName = (spokenName ?? '').trim();
+    if (cleanName.isNotEmpty) {
+      return 'Hey $cleanName, reminder: $title.';
+    }
+    return 'Reminder: $title.';
+  }
+
+  /// Schedules an exact wake alarm that fires a notification AND speaks [spokenText]
+  /// via cached ElevenLabs audio (offline-capable even with app closed).
+  Future<bool> scheduleSpokenOneShot({
+    required int id,
+    required Duration delay,
+    required String title,
+    required String body,
+    String? payload,
+    VoiceService? voiceService,
+    String? spokenText,
+    String? spokenName,
+    String? taskId,
+  }) async {
+    if (!_initialized || _plugin == null) return false;
+    final fireAt = DateTime.now().add(delay);
+    final alarmId = 90000 + (id.abs() % 9000);
+    final notifId = 100000 + alarmId;
+
+    String? audioPath;
+    if (voiceService != null) {
+      audioPath = await voiceService.precacheAudio(
+        spokenText ?? buildReminderSpeech(title: title, spokenName: spokenName),
+      );
+    }
+
+    await AlarmAudioService.scheduleAlarm(
+      alarmId: alarmId,
+      fireAt: fireAt,
+      title: title,
+      body: body,
+      payload: payload ?? 'reminder:$alarmId',
+      notifId: notifId,
+      audioPath: audioPath,
+      mode: 'one_off',
+      taskId: taskId,
+    );
+    return true;
+  }
+
+  /// Explicitly cancels scheduled notifications, exact AlarmManager wakeups,
+  /// and cached speech audio for a deleted/removed task.
+  Future<void> cancelTaskSchedule(
+    String taskId, {
+    String? taskTitle,
+    VoiceService? voiceService,
+    String? spokenName,
+  }) async {
+    final baseId = taskId.hashCode.abs() % 50000;
+    if (_plugin != null && _initialized) {
+      try {
+        await _plugin!.cancel(baseId);
+        await _plugin!.cancel(100000 + baseId);
+        for (int wd = DateTime.monday; wd <= DateTime.friday; wd++) {
+          await _plugin!.cancel(baseId + wd);
+        }
+      } catch (_) {}
+    }
+    await AlarmAudioService.cancelAlarm(baseId);
+    if (voiceService != null &&
+        taskTitle != null &&
+        taskTitle.trim().isNotEmpty) {
+      await voiceService.deleteCachedAudioFor(
+        buildReminderSpeech(title: taskTitle, spokenName: spokenName),
+      );
+      await voiceService.deleteCachedAudioFor(
+        buildReminderSpeech(title: taskTitle, spokenName: null),
+      );
+    }
+  }
+
+  Future<void> syncScheduledTasks(
+    List<ScheduledTask> tasks, {
+    VoiceService? voiceService,
+    String? spokenName,
+  }) async {
+    if (!_initialized || _plugin == null) return;
+    try {
+      final pending = await _plugin!.pendingNotificationRequests();
+      for (final req in pending) {
+        if (req.id < 90000) {
+          await _plugin!.cancel(req.id);
+        }
+      }
+      final keepAlarmIds = <int>{};
+      int count = 0;
+
+      for (final task in tasks) {
+        if (!task.isActive || task.isCompleted || task.triggerType != 'time') {
+          continue;
+        }
+        final parts = (task.timeOfDay ?? '08:30').split(':');
+        final hour = parts.isNotEmpty ? (int.tryParse(parts[0]) ?? 8) : 8;
+        final minute = parts.length > 1 ? (int.tryParse(parts[1]) ?? 30) : 30;
+        final baseId = task.id.hashCode.abs() % 50000;
+        keepAlarmIds.add(baseId);
+        final payload = '${task.taskType}:${task.id}';
+        final formattedTime = TimeFormatter.formatHhMm(task.timeOfDay);
+        final title = formattedTime.isNotEmpty
+            ? 'Iky: ${task.title} ($formattedTime)'
+            : 'Iky: ${task.title}';
+        final rawBody = task.description.isNotEmpty
+            ? task.description
+            : 'Scheduled reminder';
+        final body = TimeFormatter.formatEmbeddedTimes(rawBody);
+
+        String? cachedAudio;
+        if (voiceService != null) {
+          cachedAudio = await voiceService.precacheAudio(
+            buildReminderSpeech(title: task.title, spokenName: spokenName),
+          );
+        }
+
+        final cron = (task.cronExpression ?? '').trim().toLowerCase();
+        final dow = (task.dayOfWeek ?? '').trim().toLowerCase();
+        final isWeekdays = task.scheduleType == 'weekdays' ||
+            dow == 'weekdays' ||
+            dow == 'mon-fri' ||
+            cron.endsWith('1-5') ||
+            cron.endsWith('mon-fri');
+
+        if (isWeekdays) {
+          DateTime? earliestFire;
+          for (int wd = DateTime.monday; wd <= DateTime.friday; wd++) {
+            final nextTz = _nextWeekdayTime(wd, hour, minute);
+            final dtLocal = DateTime(
+              nextTz.year,
+              nextTz.month,
+              nextTz.day,
+              nextTz.hour,
+              nextTz.minute,
+            );
+            if (earliestFire == null || dtLocal.isBefore(earliestFire)) {
+              earliestFire = dtLocal;
+            }
+            if (cachedAudio == null) {
+              await _scheduleZoned(
+                id: baseId + wd,
+                title: title,
+                body: body,
+                scheduledDate: nextTz,
+                matchComponents: DateTimeComponents.dayOfWeekAndTime,
+                payload: payload,
+              );
+            }
+            count++;
+          }
+          if (earliestFire != null) {
+            await AlarmAudioService.scheduleAlarm(
+              alarmId: baseId,
+              fireAt: earliestFire,
+              title: title,
+              body: body,
+              payload: payload,
+              notifId: 100000 + baseId,
+              audioPath: cachedAudio,
+              mode: 'weekdays',
+              taskId: task.id,
+              hour: hour,
+              minute: minute,
+            );
+          }
+        } else if (task.scheduleType == 'weekly') {
+          final targetDay = _parseWeekday(dow);
+          final nextTz = _nextWeekdayTime(targetDay, hour, minute);
+          await AlarmAudioService.scheduleAlarm(
+            alarmId: baseId,
+            fireAt: DateTime(
+              nextTz.year,
+              nextTz.month,
+              nextTz.day,
+              nextTz.hour,
+              nextTz.minute,
+            ),
+            title: title,
+            body: body,
+            payload: payload,
+            notifId: 100000 + baseId,
+            audioPath: cachedAudio,
+            mode: 'weekly',
+            taskId: task.id,
+            hour: hour,
+            minute: minute,
+          );
+          if (cachedAudio == null) {
+            await _scheduleZoned(
+              id: baseId,
+              title: title,
+              body: body,
+              scheduledDate: nextTz,
+              matchComponents: DateTimeComponents.dayOfWeekAndTime,
+              payload: payload,
+            );
+          }
+          count++;
+        } else if (task.scheduleType == 'one_off') {
+          // One-off 1-min tests use scheduleSpokenOneShot explicitly; keep sync clean
+          final nextTz = _nextDailyTime(hour, minute);
+          await AlarmAudioService.scheduleAlarm(
+            alarmId: baseId,
+            fireAt: DateTime(
+              nextTz.year,
+              nextTz.month,
+              nextTz.day,
+              nextTz.hour,
+              nextTz.minute,
+            ),
+            title: title,
+            body: body,
+            payload: payload,
+            notifId: 100000 + baseId,
+            audioPath: cachedAudio,
+            mode: 'one_off',
+            taskId: task.id,
+          );
+          count++;
+        } else {
+          final nextTz = _nextDailyTime(hour, minute);
+          await AlarmAudioService.scheduleAlarm(
+            alarmId: baseId,
+            fireAt: DateTime(
+              nextTz.year,
+              nextTz.month,
+              nextTz.day,
+              nextTz.hour,
+              nextTz.minute,
+            ),
+            title: title,
+            body: body,
+            payload: payload,
+            notifId: 100000 + baseId,
+            audioPath: cachedAudio,
+            mode: 'daily',
+            taskId: task.id,
+            hour: hour,
+            minute: minute,
+          );
+          if (cachedAudio == null) {
+            await _scheduleZoned(
+              id: baseId,
+              title: title,
+              body: body,
+              scheduledDate: nextTz,
+              matchComponents: DateTimeComponents.time,
+              payload: payload,
+            );
+          }
+          count++;
+        }
+      }
+
+      await AlarmAudioService.cancelAllTrackedTaskAlarmsExcept(keepAlarmIds);
+      _scheduledCount = count;
+      _lastSyncedAt = DateTime.now();
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<bool> _scheduleZoned({
+    required int id,
+    required String title,
+    required String body,
+    required tz.TZDateTime scheduledDate,
+    DateTimeComponents? matchComponents,
+    String? payload,
+  }) async {
+    if (_plugin == null) return false;
+    try {
+      await _plugin!.zonedSchedule(
+        id,
+        title,
+        body,
+        scheduledDate,
+        _defaultDetails(),
+        androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+        uiLocalNotificationDateInterpretation:
+            UILocalNotificationDateInterpretation.absoluteTime,
+        matchDateTimeComponents: matchComponents,
+        payload: payload,
+      );
+      return true;
+    } catch (_) {
+      try {
+        await _plugin!.zonedSchedule(
+          id,
+          title,
+          body,
+          scheduledDate,
+          _defaultDetails(),
+          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+          uiLocalNotificationDateInterpretation:
+              UILocalNotificationDateInterpretation.absoluteTime,
+          matchDateTimeComponents: matchComponents,
+          payload: payload,
+        );
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+  }
+
+  tz.TZDateTime _nextDailyTime(int hour, int minute) {
+    final now = tz.TZDateTime.now(tz.local);
+    var scheduled =
+        tz.TZDateTime(tz.local, now.year, now.month, now.day, hour, minute);
+    if (!scheduled.isAfter(now)) {
+      scheduled = scheduled.add(const Duration(days: 1));
+    }
+    return scheduled;
+  }
+
+  tz.TZDateTime _nextWeekdayTime(int weekday, int hour, int minute) {
+    var scheduled = _nextDailyTime(hour, minute);
+    while (scheduled.weekday != weekday) {
+      scheduled = scheduled.add(const Duration(days: 1));
+    }
+    return scheduled;
+  }
+
+  int _parseWeekday(String dow) {
+    switch (dow) {
+      case 'tue':
+        return DateTime.tuesday;
+      case 'wed':
+        return DateTime.wednesday;
+      case 'thu':
+        return DateTime.thursday;
+      case 'fri':
+        return DateTime.friday;
+      case 'sat':
+        return DateTime.saturday;
+      case 'sun':
+        return DateTime.sunday;
+      default:
+        return DateTime.monday;
+    }
+  }
+}

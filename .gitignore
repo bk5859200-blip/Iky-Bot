@@ -1,0 +1,45 @@
+# Environment & Secrets
+.env
+backend/.env
+*.env
+!.env.example
+!backend/.env.example
+env.json
+frontend/env.json
+
+# Google OAuth Credentials
+credentials.json
+backend/credentials.json
+token.json
+backend/token.json
+
+# Firebase & Signing Keys
+*firebase*.json
+*service-account*.json
+serviceAccountKey*.json
+frontend/android/app/google-services.json
+frontend/ios/Runner/GoogleService-Info.plist
+keys/
+*.jks
+*.keystore
+key.properties
+frontend/android/key.properties
+
+# Databases & Caches
+*.db
+*.sqlite
+*.sqlite3
+backend/tts_cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+backend/venv/
+
+# Flutter Build & Tooling & APK Outputs
+frontend/build/
+frontend/android/build/
+frontend/.dart_tool/
+frontend/.flutter-plugins*
+*.apk
+.idea/
+.vscode/

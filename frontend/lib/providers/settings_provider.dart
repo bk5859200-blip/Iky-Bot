@@ -1,0 +1,424 @@
+import 'package:flutter/material.dart';
+import 'package:local_auth/local_auth.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../services/calendar_service.dart';
+import '../services/email_service.dart';
+import '../services/google_auth_service.dart';
+import '../services/local_db_service.dart';
+import '../services/local_notification_service.dart';
+import '../services/secret_store_service.dart';
+import '../services/voice_service.dart';
+import '../utils/time_formatter.dart';
+
+class SettingsProvider extends ChangeNotifier {
+  final SecretStoreService _secrets;
+  final LocalDbService _db;
+  final EmailService _email;
+  final GoogleAuthService? _googleAuth;
+  final CalendarService _calendar;
+  final VoiceService _voice;
+  final LocalNotificationService? _notifications;
+  final bool _skipPlatformInit;
+
+  static final RegExp _validNameRegex = RegExp(
+    r"^[\p{L}\s\-']+$",
+    unicode: true,
+  );
+
+  /// Validates display names: 1..24 chars, Unicode letters/spaces/hyphens/apostrophes.
+  static String? validateName(String raw) {
+    final clean = raw.trim();
+    if (clean.isEmpty) return 'Enter your name to continue';
+    if (clean.length > 24) return 'Name must be 24 characters or fewer';
+    if (!_validNameRegex.hasMatch(clean)) {
+      return "Use letters, spaces, hyphens (-), or apostrophes (') only";
+    }
+    return null;
+  }
+
+  String _userName = '';
+  String _userPronunciation = '';
+  bool _onboardingDone = false;
+  bool _prefsLoaded = false;
+  ThemeMode _themeMode = ThemeMode.system;
+  bool _appLockEnabled = false;
+  bool _isAppLocked = false;
+  bool _use24HourFormat = false;
+  TimeOfDay _briefingTime = const TimeOfDay(hour: 8, minute: 30);
+  void Function()? onProfileNameChanged;
+
+  SettingsProvider({
+    required SecretStoreService secrets,
+    required LocalDbService db,
+    required EmailService email,
+    GoogleAuthService? googleAuth,
+    required CalendarService calendar,
+    required VoiceService voice,
+    LocalNotificationService? notifications,
+    bool skipPlatformInit = false,
+  })  : _secrets = secrets,
+        _db = db,
+        _email = email,
+        _googleAuth = googleAuth,
+        _calendar = calendar,
+        _voice = voice,
+        _notifications = notifications,
+        _skipPlatformInit = skipPlatformInit {
+    TimeFormatter.defaultUse24Hour = _use24HourFormat;
+    if (skipPlatformInit) {
+      _prefsLoaded = true;
+      _onboardingDone = true;
+    } else {
+      _init();
+    }
+  }
+
+  String get userName => _userName;
+  String get userPronunciation => _userPronunciation;
+  String get spokenName => _userPronunciation.trim().isNotEmpty
+      ? _userPronunciation.trim()
+      : _userName.trim();
+  bool get onboardingDone => _onboardingDone;
+  bool get prefsLoaded => _prefsLoaded;
+  ThemeMode get themeMode => _themeMode;
+  bool get appLockEnabled => _appLockEnabled;
+  bool get isAppLocked => _isAppLocked;
+  bool get use24HourFormat => _use24HourFormat;
+  TimeOfDay get briefingTime => _briefingTime;
+
+  bool get emailConnected => _secrets.hasGmail;
+  String get emailAddress => _secrets.activeEmailAddress;
+  String get emailAuthMode => _secrets.emailAuthMode;
+  bool get calendarConnected => _calendar.isConfigured;
+  bool get calendarDeviceGranted => _calendar.hasPermission;
+  bool get calendarPermanentlyDenied => _calendar.isPermanentlyDenied;
+  bool get googleCalendarConnected => _calendar.isGoogleCalendarReady;
+  int get syncedCalendarsCount => _calendar.syncedCalendarCount;
+
+  Future<void> _init() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _userName = (prefs.getString('iky_user_name') ?? '').trim();
+      _userPronunciation =
+          (prefs.getString('iky_user_pronunciation') ?? '').trim();
+      _onboardingDone = prefs.getBool('iky_onboarding_done') ?? false;
+      final themeStr = prefs.getString('iky_theme_mode') ?? 'system';
+      _themeMode = _parseThemeMode(themeStr);
+      _appLockEnabled = prefs.getBool('iky_app_lock') ?? false;
+      _isAppLocked = _appLockEnabled && _onboardingDone;
+      _use24HourFormat = prefs.getBool('iky_use_24h') ?? false;
+      TimeFormatter.defaultUse24Hour = _use24HourFormat;
+
+      final bh = prefs.getInt('iky_briefing_hour') ?? 8;
+      final bm = prefs.getInt('iky_briefing_minute') ?? 30;
+      _briefingTime = TimeOfDay(hour: bh, minute: bm);
+    } catch (_) {}
+    await _calendar.initialize();
+    _prefsLoaded = true;
+    notifyListeners();
+  }
+
+  ThemeMode _parseThemeMode(String raw) {
+    switch (raw) {
+      case 'light':
+        return ThemeMode.light;
+      case 'dark':
+        return ThemeMode.dark;
+      default:
+        return ThemeMode.system;
+    }
+  }
+
+  Future<void> setThemeMode(ThemeMode mode) async {
+    _themeMode = mode;
+    notifyListeners();
+    if (_skipPlatformInit) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final val = mode == ThemeMode.light
+          ? 'light'
+          : (mode == ThemeMode.dark ? 'dark' : 'system');
+      await prefs.setString('iky_theme_mode', val);
+    } catch (_) {}
+  }
+
+  Future<void> setUse24HourFormat(bool value) async {
+    _use24HourFormat = value;
+    TimeFormatter.defaultUse24Hour = value;
+    notifyListeners();
+    final tasks = await _db.listTasks();
+    await _notifications?.syncScheduledTasks(
+      tasks,
+      voiceService: _voice,
+      spokenName: spokenName,
+    );
+    if (_skipPlatformInit) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('iky_use_24h', value);
+    } catch (_) {}
+  }
+
+  /// Updates the user's saved name & optional spoken pronunciation, clears stale
+  /// cached TTS audio, and re-caches all scheduled reminders with the new name.
+  Future<void> setProfileName({
+    required String name,
+    String? pronunciation,
+  }) async {
+    final cleanName = name.trim();
+    if (validateName(cleanName) != null) return;
+    final cleanPron = (pronunciation ?? _userPronunciation).trim();
+    final changed = cleanName != _userName || cleanPron != _userPronunciation;
+    _userName = cleanName;
+    _userPronunciation = cleanPron;
+    notifyListeners();
+
+    if (!_skipPlatformInit) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('iky_user_name', cleanName);
+        if (cleanPron.isEmpty) {
+          await prefs.remove('iky_user_pronunciation');
+        } else {
+          await prefs.setString('iky_user_pronunciation', cleanPron);
+        }
+      } catch (_) {}
+    }
+
+    if (changed) {
+      await _voice.invalidateAllCache();
+      final tasks = await _db.listTasks();
+      await _notifications?.syncScheduledTasks(
+        tasks,
+        voiceService: _voice,
+        spokenName: spokenName,
+      );
+      onProfileNameChanged?.call();
+    }
+  }
+
+  Future<void> setUserName(String name) => setProfileName(name: name);
+
+  Future<void> completeOnboarding({
+    String? name,
+    String? pronunciation,
+  }) async {
+    final incomingName = (name ?? '').trim();
+    final incomingPron = (pronunciation ?? '').trim();
+    final changed = (incomingName.isNotEmpty && incomingName != _userName) ||
+        incomingPron != _userPronunciation;
+    if (incomingName.isNotEmpty && validateName(incomingName) == null) {
+      _userName = incomingName;
+      _userPronunciation = incomingPron;
+    }
+    _onboardingDone = true;
+    _isAppLocked = false;
+    notifyListeners();
+    if (!_skipPlatformInit) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool('iky_onboarding_done', true);
+        await prefs.setString('iky_user_name', _userName);
+        if (_userPronunciation.isEmpty) {
+          await prefs.remove('iky_user_pronunciation');
+        } else {
+          await prefs.setString('iky_user_pronunciation', _userPronunciation);
+        }
+      } catch (_) {}
+    }
+    if (changed) {
+      await _voice.invalidateAllCache();
+      final tasks = await _db.listTasks();
+      await _notifications?.syncScheduledTasks(
+        tasks,
+        voiceService: _voice,
+        spokenName: spokenName,
+      );
+      onProfileNameChanged?.call();
+    }
+  }
+
+  Future<void> replayOnboarding() async {
+    _onboardingDone = false;
+    notifyListeners();
+  }
+
+  Future<void> setBriefingTime(TimeOfDay time) async {
+    _briefingTime = time;
+    final hh = time.hour.toString().padLeft(2, '0');
+    final mm = time.minute.toString().padLeft(2, '0');
+    final tasks = await _db.listTasks();
+    for (final t in tasks.where((t) => t.taskType == 'briefing')) {
+      await _db.updateTask(
+        taskId: t.id,
+        timeOfDay: '$hh:$mm',
+        cronExpression: '${time.minute} ${time.hour} * * *',
+      );
+    }
+    final refreshed = await _db.listTasks();
+    await _notifications?.syncScheduledTasks(
+      refreshed,
+      voiceService: _voice,
+      spokenName: spokenName,
+    );
+    notifyListeners();
+
+    if (!_skipPlatformInit) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setInt('iky_briefing_hour', time.hour);
+        await prefs.setInt('iky_briefing_minute', time.minute);
+      } catch (_) {}
+    }
+  }
+
+  Future<GoogleAuthResult> connectWithGoogle() async {
+    if (_googleAuth == null) {
+      return const GoogleAuthResult(
+        ok: false,
+        message: 'Google Sign-In is unavailable in this mode.',
+      );
+    }
+    final res = await _googleAuth!.signIn();
+    notifyListeners();
+    return res;
+  }
+
+  Future<Map<String, dynamic>> verifyAndLinkEmail(
+    String address,
+    String appPassword,
+  ) async {
+    final res = await _email.verifyCredentials(
+      address: address,
+      appPassword: appPassword,
+    );
+    if (res['ok'] == true) {
+      await _secrets.saveLinkedAccounts(
+        gmailAddress: address.trim(),
+        gmailAppPassword: appPassword,
+      );
+    }
+    notifyListeners();
+    return res;
+  }
+
+  Future<void> disconnectEmail() async {
+    await _googleAuth?.signOut();
+    await _secrets.clearGmail();
+    notifyListeners();
+  }
+
+  Future<bool> requestCalendarAccess() async {
+    final res = await requestCalendarAccessWithStatus();
+    return res == CalendarPermResult.granted;
+  }
+
+  Future<CalendarPermResult> requestCalendarAccessWithStatus() async {
+    final res = await _calendar.requestPermissionWithStatus();
+    await _notifications?.refreshPermissionStatus();
+    notifyListeners();
+    return res;
+  }
+
+  Future<bool> openPhoneAppSettings() => _calendar.openPhoneAppSettings();
+
+  Future<void> refreshCalendarAccess() async {
+    await _calendar.checkPermission();
+    await _notifications?.refreshPermissionStatus();
+    notifyListeners();
+  }
+
+  Future<({bool ok, String message})> enableGoogleCalendarRest() async {
+    final res = await _calendar.enableGoogleCalendarRest();
+    notifyListeners();
+    return res;
+  }
+
+  Future<void> requestAllPermissions() async {
+    await _notifications?.requestAllFriendlyPermissions();
+    await _calendar.checkPermission();
+    notifyListeners();
+  }
+
+  Future<bool> toggleAppLock(bool enable) async {
+    if (_skipPlatformInit) {
+      _appLockEnabled = enable;
+      notifyListeners();
+      return true;
+    }
+    final auth = LocalAuthentication();
+    try {
+      final supported = await auth.isDeviceSupported();
+      if (!supported) {
+        return false;
+      }
+      if (enable) {
+        final ok = await auth.authenticate(
+          localizedReason: 'Confirm fingerprint or PIN to turn on App Lock',
+          options: const AuthenticationOptions(biometricOnly: false),
+        );
+        if (!ok) return false;
+      }
+      _appLockEnabled = enable;
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('iky_app_lock', enable);
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> unlockApp() async {
+    if (!_appLockEnabled || _skipPlatformInit) {
+      _isAppLocked = false;
+      notifyListeners();
+      return true;
+    }
+    final auth = LocalAuthentication();
+    try {
+      final ok = await auth.authenticate(
+        localizedReason: 'Unlock Iky',
+        options: const AuthenticationOptions(
+          biometricOnly: false,
+          stickyAuth: true,
+        ),
+      );
+      if (ok) {
+        _isAppLocked = false;
+        notifyListeners();
+      }
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void lockIfEnabled() {
+    if (_appLockEnabled && _onboardingDone) {
+      _isAppLocked = true;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> scheduleOneMinuteSpokenReminder() async {
+    if (_notifications == null) return false;
+    final cleanSpoken = spokenName;
+    final spoken = cleanSpoken.isNotEmpty
+        ? 'Hey $cleanSpoken, your one-minute reminder just went off.'
+        : 'Your one-minute reminder just went off.';
+    final body = _userName.trim().isNotEmpty
+        ? 'Hey ${_userName.trim()}, your 1-minute spoken reminder just fired.'
+        : 'Your 1-minute spoken reminder just fired.';
+    return _notifications!.scheduleSpokenOneShot(
+      id: 95001,
+      delay: const Duration(minutes: 1),
+      title: 'Iky Reminder',
+      body: body,
+      payload: 'reminder_1m',
+      voiceService: _voice,
+      spokenText: spoken,
+      spokenName: cleanSpoken,
+    );
+  }
+}

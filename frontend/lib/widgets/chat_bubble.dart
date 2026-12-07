@@ -1,0 +1,236 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_animate/flutter_animate.dart';
+import 'package:flutter_markdown/flutter_markdown.dart';
+import 'package:provider/provider.dart';
+import '../models/chat_message.dart';
+import '../providers/settings_provider.dart';
+import '../theme/app_colors.dart';
+import '../utils/time_formatter.dart';
+import 'confirmation_card.dart';
+import 'pressable.dart';
+
+class ChatBubble extends StatelessWidget {
+  final ChatMessage message;
+  final Function(String actionId, bool confirm)? onConfirmAction;
+  final VoidCallback? onSpeak;
+
+  const ChatBubble({
+    super.key,
+    required this.message,
+    this.onConfirmAction,
+    this.onSpeak,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final pal = IkyPalette.of(context);
+    final isUser = message.isUser;
+    final use24 = context.select<SettingsProvider?, bool>(
+      (s) => s?.use24HourFormat ?? TimeFormatter.defaultUse24Hour,
+    );
+    final timeStr =
+        TimeFormatter.formatDateTimeTime(message.timestamp, use24Hour: use24);
+
+    return Column(
+      crossAxisAlignment:
+          isUser ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment:
+              isUser ? MainAxisAlignment.end : MainAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            Flexible(
+              child: Container(
+                margin: const EdgeInsets.symmetric(vertical: 3),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 15, vertical: 11),
+                constraints: BoxConstraints(
+                  maxWidth: MediaQuery.of(context).size.width * 0.80,
+                ),
+                decoration: BoxDecoration(
+                  color: isUser ? pal.userBubble : pal.botBubble,
+                  borderRadius: BorderRadius.only(
+                    topLeft: const Radius.circular(20),
+                    topRight: const Radius.circular(20),
+                    bottomLeft: Radius.circular(isUser ? 20 : 6),
+                    bottomRight: Radius.circular(isUser ? 6 : 20),
+                  ),
+                  border: isUser ? null : Border.all(color: pal.border),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: AppColors.shadowSubtle,
+                      blurRadius: 8,
+                      offset: Offset(0, 2),
+                    ),
+                  ],
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (isUser)
+                      Text(
+                        message.text,
+                        style: TextStyle(
+                          fontSize: 15,
+                          height: 1.4,
+                          color: pal.userBubbleText,
+                        ),
+                      )
+                    else
+                      MarkdownBody(
+                        data: message.text,
+                        shrinkWrap: true,
+                        selectable: false,
+                        styleSheet: MarkdownStyleSheet(
+                          p: TextStyle(
+                            fontSize: 14.8,
+                            height: 1.45,
+                            color: pal.textPrimary,
+                          ),
+                          strong: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            color: pal.textPrimary,
+                          ),
+                          h1: TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.w700,
+                            color: pal.textPrimary,
+                          ),
+                          h2: TextStyle(
+                            fontSize: 16.5,
+                            fontWeight: FontWeight.w700,
+                            color: pal.textPrimary,
+                          ),
+                          h3: TextStyle(
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w700,
+                            color: pal.textPrimary,
+                          ),
+                          listBullet: TextStyle(
+                            fontSize: 14.8,
+                            color: pal.textPrimary,
+                          ),
+                          code: TextStyle(
+                            backgroundColor: pal.cardSubtle,
+                            color: pal.textPrimary,
+                            fontSize: 13.5,
+                          ),
+                          horizontalRuleDecoration: BoxDecoration(
+                            border: Border(
+                              top: BorderSide(color: pal.border, width: 1),
+                            ),
+                          ),
+                        ),
+                      ),
+                    const SizedBox(height: 6),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          timeStr,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: isUser
+                                ? pal.userBubbleText.withValues(alpha: 0.65)
+                                : pal.textTertiary,
+                          ),
+                        ),
+                        if (message.isVoice) ...[
+                          const SizedBox(width: 5),
+                          Icon(
+                            Icons.mic_rounded,
+                            size: 13,
+                            color: isUser
+                                ? pal.userBubbleText.withValues(alpha: 0.65)
+                                : pal.textTertiary,
+                          ),
+                        ],
+                        if (!isUser) ...[
+                          const SizedBox(width: 10),
+                          Pressable(
+                            onTap: () {
+                              Clipboard.setData(
+                                  ClipboardData(text: message.text));
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('Copied to clipboard'),
+                                  duration: Duration(seconds: 1),
+                                ),
+                              );
+                            },
+                            borderRadius: BorderRadius.circular(10),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 7, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: pal.cardSubtle,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Icon(
+                                Icons.copy_rounded,
+                                size: 12.5,
+                                color: pal.textSecondary,
+                              ),
+                            ),
+                          ),
+                          if (onSpeak != null) ...[
+                            const SizedBox(width: 6),
+                            Pressable(
+                              onTap: onSpeak,
+                              borderRadius: BorderRadius.circular(12),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: pal.tealTint,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.volume_up_rounded,
+                                      size: 13,
+                                      color: pal.textPrimary,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      'Speak',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: pal.textPrimary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (message.confirmation != null)
+          ConfirmationCard(
+            confirmation: message.confirmation!,
+            onConfirm: () =>
+                onConfirmAction?.call(message.confirmation!.actionId, true),
+            onCancel: () =>
+                onConfirmAction?.call(message.confirmation!.actionId, false),
+          ),
+        const SizedBox(height: 6),
+      ],
+    )
+        .animate()
+        .fadeIn(duration: 180.ms, curve: Curves.easeOut)
+        .slideY(begin: 0.06, end: 0, duration: 200.ms, curve: Curves.easeOut);
+  }
+}

@@ -1,0 +1,754 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:flutter_markdown/flutter_markdown.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:provider/provider.dart';
+
+import 'package:iky_bot/models/chat_message.dart';
+import 'package:iky_bot/models/scheduled_task.dart';
+import 'package:iky_bot/providers/chat_provider.dart';
+import 'package:iky_bot/providers/settings_provider.dart';
+import 'package:iky_bot/providers/task_provider.dart';
+import 'package:iky_bot/screens/chat_screen.dart';
+import 'package:iky_bot/screens/home_screen.dart';
+import 'package:iky_bot/screens/onboarding_screen.dart';
+import 'package:iky_bot/screens/settings_screen.dart';
+import 'package:iky_bot/screens/tasks_screen.dart';
+import 'package:iky_bot/services/app_updater_service.dart';
+import 'package:iky_bot/services/briefing_service.dart';
+import 'package:iky_bot/services/calendar_service.dart';
+import 'package:iky_bot/services/diagnostic_log_service.dart';
+import 'package:iky_bot/services/email_service.dart';
+import 'package:iky_bot/services/gemini_agent_service.dart';
+import 'package:iky_bot/services/google_auth_service.dart';
+import 'package:iky_bot/services/local_db_service.dart';
+import 'package:iky_bot/services/local_notification_service.dart';
+import 'package:iky_bot/services/secret_store_service.dart';
+import 'package:iky_bot/services/voice_service.dart';
+import 'package:iky_bot/theme/app_theme.dart';
+import 'package:iky_bot/utils/time_formatter.dart';
+import 'package:iky_bot/widgets/chat_bubble.dart';
+import 'package:iky_bot/widgets/pressable.dart';
+import 'package:iky_bot/widgets/task_card.dart';
+import 'package:iky_bot/widgets/voice_orb_widget.dart';
+
+class _TestHarness {
+  late final SecretStoreService secrets;
+  late final LocalDbService db;
+  late final GoogleAuthService googleAuth;
+  late final EmailService email;
+  late final CalendarService calendar;
+  late final BriefingService briefing;
+  late final VoiceService voice;
+  late final LocalNotificationService notifications;
+  late final GeminiAgentService agent;
+  late final AppUpdaterService updater;
+  late final SettingsProvider settings;
+  late final TaskProvider tasks;
+  late final ChatProvider chat;
+
+  _TestHarness({http.Client? httpClient}) {
+    TimeFormatter.defaultUse24Hour = false;
+    secrets = SecretStoreService(skipPlatformInit: true);
+    db = LocalDbService(inMemoryOnly: true);
+    googleAuth = GoogleAuthService(secrets, skipPlatformInit: true);
+    email = EmailService(
+      secrets,
+      googleAuth: googleAuth,
+      httpClient: httpClient,
+    );
+    calendar = CalendarService(
+      secrets,
+      httpClient: httpClient,
+      skipPlatformInit: true,
+    );
+    briefing = BriefingService(db, email, calendar);
+    voice = VoiceService(
+      secrets,
+      skipPlatformInit: true,
+      httpClient: httpClient,
+    );
+    notifications = LocalNotificationService(skipPlatformInit: true);
+    updater = AppUpdaterService(
+      secrets: secrets,
+      httpClient: httpClient,
+      skipPlatformInit: true,
+      versionOverride: '2.0.3',
+    );
+    agent = GeminiAgentService(
+      secrets: secrets,
+      db: db,
+      email: email,
+      calendar: calendar,
+      notifications: notifications,
+      voice: voice,
+      briefing: briefing,
+      httpClient: httpClient,
+    );
+    settings = SettingsProvider(
+      secrets: secrets,
+      db: db,
+      email: email,
+      googleAuth: googleAuth,
+      calendar: calendar,
+      voice: voice,
+      notifications: notifications,
+      skipPlatformInit: true,
+    );
+    agent.getUserName = () => settings.userName;
+    agent.getSpokenName = () => settings.spokenName;
+    tasks = TaskProvider(
+      db: db,
+      localNotifications: notifications,
+      briefingService: briefing,
+      emailService: email,
+      voiceService: voice,
+      getUserName: () => settings.userName,
+      getSpokenName: () => settings.spokenName,
+      skipAutoLoad: true,
+    );
+    chat = ChatProvider(
+      db: db,
+      agent: agent,
+      voiceService: voice,
+      taskProvider: tasks,
+      getUserName: () => settings.userName,
+      skipPlatformInit: true,
+    );
+    settings.onProfileNameChanged = chat.refreshGreetingIfApplicable;
+  }
+
+  Widget wrap(Widget child, {ThemeMode themeMode = ThemeMode.light}) {
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider.value(value: secrets),
+        ChangeNotifierProvider.value(value: updater),
+        Provider.value(value: db),
+        Provider.value(value: email),
+        Provider.value(value: calendar),
+        Provider.value(value: briefing),
+        ChangeNotifierProvider.value(value: voice),
+        ChangeNotifierProvider.value(value: notifications),
+        ChangeNotifierProvider.value(value: settings),
+        ChangeNotifierProvider.value(value: tasks),
+        ChangeNotifierProvider.value(value: chat),
+      ],
+      child: MaterialApp(
+        theme: AppTheme.lightTheme,
+        darkTheme: AppTheme.darkTheme,
+        themeMode: themeMode,
+        home: child,
+      ),
+    );
+  }
+}
+
+void main() {
+  group('v2.0.2 Core Services & Bugfixes', () {
+    test('SecretStoreService defaults to My voice & strips pasted App Password spaces', () async {
+      final store = SecretStoreService(skipPlatformInit: true);
+      expect(store.geminiModel, 'gemini-3.1-flash-lite');
+      expect(store.defaultVoiceId, '56AoDkrOh6qfVPDXZ7Pt');
+
+      await store.saveLinkedAccounts(
+        gmailAddress: 'alex@example.com',
+        gmailAppPassword: 'abcd efgh ijkl mnop',
+      );
+      expect(store.hasGmail, isTrue);
+      expect(store.gmailAppPassword, 'abcdefghijklmnop');
+      await store.clearGmail();
+      expect(store.hasGmail, isFalse);
+    });
+
+    test('VoiceService puts My voice first, tries it first, and shows clear notice on 402 -> Alice', () async {
+      expect(VoiceService.curatedVoices.first.name, 'My voice');
+      expect(VoiceService.curatedVoices.first.id, '56AoDkrOh6qfVPDXZ7Pt');
+
+      final cleaned = VoiceService.prepareForSpeech(
+        '### Good morning!\n• Revise **DBMS** at 07:00 and meet at 14:30 😊 https://example.com',
+      );
+      expect(cleaned, isNot(contains('###')));
+      expect(cleaned, isNot(contains('**')));
+      expect(cleaned, isNot(contains('https://')));
+      expect(cleaned, contains('seven a.m.'));
+      expect(cleaned, contains('two thirty p.m.'));
+
+      // Track call order: My voice MUST be called before Alice
+      final calledVoices = <String>[];
+      final client = MockClient((req) async {
+        final segs = req.url.pathSegments;
+        final vid = segs.isNotEmpty ? segs.last : '';
+        calledVoices.add(vid);
+        if (vid == '56AoDkrOh6qfVPDXZ7Pt') {
+          return http.Response('{"detail":"payment_required"}', 402);
+        }
+        return http.Response.bytes(List<int>.filled(256, 1), 200);
+      });
+
+      final h = _TestHarness(httpClient: client);
+      h.secrets.setTestOverrides(elevenLabsKey: 'sk_test');
+      final notices = <String>[];
+      h.voice.onVoiceUnavailable = notices.add;
+
+      expect(h.voice.selectedVoiceId, '56AoDkrOh6qfVPDXZ7Pt');
+      await h.voice.speak('Hello Alex. Ready now.', isPreview: true);
+      await Future.delayed(const Duration(milliseconds: 80));
+
+      expect(calledVoices.first, '56AoDkrOh6qfVPDXZ7Pt');
+      expect(calledVoices, contains('Xb7hH8MSUJpSbSDYk0k2'));
+      expect(h.voice.customVoiceLocked, isTrue);
+      expect(notices.length, 1);
+      expect(notices.single, VoiceService.customVoicePaidPlanNotice);
+
+      // Subsequent speak uses Alice directly without repeating paid-plan notice
+      await h.voice.speak('Second line.', isPreview: true);
+      expect(notices.length, 1);
+    });
+
+    test('Tasks start empty, never re-seed on delete+restart, and purge legacy defaults cleanly', () async {
+      final h = _TestHarness();
+      await h.db.initialize();
+      await h.tasks.loadTasks();
+
+      // Fresh install has ZERO seeded tasks or reminders
+      expect(h.tasks.tasks, isEmpty);
+      expect(h.tasks.reminders, isEmpty);
+
+      final emptyChat =
+          await h.agent.processMessage(userMessage: 'what are my tasks?');
+      expect(emptyChat.reply, contains('completely clear'));
+
+      // Add one user task -> shows ONLY it with AM/PM formatting
+      final created = await h.tasks.addTask({
+        'title': 'Revise DBMS',
+        'schedule_type': 'daily',
+        'time_of_day': '07:00',
+      });
+      expect(created, isNotNull);
+      expect(h.tasks.tasks.length, 1);
+      expect(h.tasks.tasks.first.title, 'Revise DBMS');
+
+      final oneTaskChat =
+          await h.agent.processMessage(userMessage: 'what are my tasks?');
+      expect(oneTaskChat.reply, contains('Revise DBMS'));
+      expect(oneTaskChat.reply, contains('7:00 AM'));
+      expect(oneTaskChat.reply, isNot(contains('Drink Water')));
+
+      // Delete all -> simulate restart (initialize twice + reload) -> STAYS empty
+      await h.tasks.deleteTask(created!.id);
+      await h.db.initialize();
+      await h.db.initialize();
+      await h.tasks.loadTasks();
+      expect(h.tasks.tasks, isEmpty);
+
+      final afterDeleteChat =
+          await h.agent.processMessage(userMessage: 'what are my tasks?');
+      expect(afterDeleteChat.reply, contains('completely clear'));
+      expect(afterDeleteChat.reply, isNot(contains('Revise DBMS')));
+
+      // Verify legacy defaults purge removes old seeded rows without touching user tasks
+      final hUpgrade = _TestHarness();
+      await hUpgrade.db.createTask(
+        title: 'Daily Morning Briefing',
+        timeOfDay: '08:30',
+      );
+      await hUpgrade.db.createTask(
+        title: 'User Custom Task',
+        timeOfDay: '19:30',
+      );
+      hUpgrade.db.runLegacyPurgeInMemoryForTest(force: true);
+      final remaining = await hUpgrade.db.listTasks();
+      expect(remaining.length, 1);
+      expect(remaining.first.title, 'User Custom Task');
+    });
+
+    test('TimeFormatter formats 12h AM/PM by default and supports 24h toggle', () {
+      TimeFormatter.defaultUse24Hour = false;
+      expect(TimeFormatter.formatHhMm('08:30'), '8:30 AM');
+      expect(TimeFormatter.formatHhMm('14:05'), '2:05 PM');
+      expect(TimeFormatter.formatHhMm('00:00'), '12:00 AM');
+      expect(TimeFormatter.formatHhMm('14:05', use24Hour: true), '14:05');
+    });
+
+    test('GeminiAgentService uses ListModels, separates errors cleanly, and streams SSE', () async {
+      await DiagnosticLogService.instance.clear();
+
+      // 1. Offline socket exception produces honest offline message + log
+      final offlineClient = MockClient(
+        (_) async => throw const SocketException('No route to host'),
+      );
+      final hOffline = _TestHarness(httpClient: offlineClient);
+      hOffline.secrets.setTestOverrides(geminiKey: 'AIzaTestKey');
+      final offRes = await hOffline.agent.processMessage(
+        userMessage: 'Tell me a quick productivity quote',
+      );
+      expect(hOffline.agent.lastErrorKind, 'no_internet');
+      expect(offRes.reply.toLowerCase(), contains('offline'));
+      expect(DiagnosticLogService.instance.entries, isNotEmpty);
+
+      // 2. HTTP 429 error produces rate-limit message (NOT "offline or timed out")
+      final rateLimitClient = MockClient((req) async {
+        if (req.url.path.endsWith('/models')) {
+          return http.Response(
+            jsonEncode({
+              'models': [
+                {
+                  'name': 'models/gemini-3.5-flash-lite',
+                  'supportedGenerationMethods': ['generateContent'],
+                }
+              ]
+            }),
+            200,
+          );
+        }
+        return http.Response('{"error":{"message":"quota"}}', 429);
+      });
+      final hRate = _TestHarness(httpClient: rateLimitClient);
+      hRate.secrets.setTestOverrides(geminiKey: 'AIzaTestKey');
+      final rateRes = await hRate.agent.processMessage(
+        userMessage: 'Explain indexing briefly',
+      );
+      expect(hRate.agent.discoveredModel, 'gemini-3.5-flash-lite');
+      expect(hRate.agent.lastErrorKind, 'http_429');
+      expect(rateRes.reply, contains('429'));
+      expect(rateRes.reply.toLowerCase(), isNot(contains('timed out')));
+
+      // 3. Streaming SSE preserves thoughtSignature & auto-omits thinkingConfig on gemini-3.5
+      String? capturedBody;
+      final sseClient = MockClient.streaming((req, bodyStream) async {
+        if (req.url.path.endsWith('/models')) {
+          final bytes = utf8.encode(jsonEncode({
+            'models': [
+              {
+                'name': 'models/gemini-3.5-flash-lite',
+                'supportedGenerationMethods': ['generateContent'],
+              }
+            ]
+          }));
+          return http.StreamedResponse(Stream.value(bytes), 200);
+        }
+        capturedBody = await bodyStream.bytesToString();
+        final sse = 'data: ${jsonEncode({
+              'candidates': [
+                {
+                  'content': {
+                    'parts': [
+                      {'text': 'All good, '}
+                    ]
+                  }
+                }
+              ]
+            })}\n\n'
+            'data: ${jsonEncode({
+              'candidates': [
+                {
+                  'content': {
+                    'parts': [
+                      {'text': 'ready.'}
+                    ]
+                  }
+                }
+              ]
+            })}\n\n';
+        return http.StreamedResponse(Stream.value(utf8.encode(sse)), 200);
+      });
+
+      final hStream = _TestHarness(httpClient: sseClient);
+      hStream.secrets.setTestOverrides(geminiKey: 'AIzaMockKey');
+      final tokens = <String>[];
+      await for (final ev in hStream.agent.streamMessage(
+        userMessage: 'Say hello to Alex',
+        history: [
+          ChatMessage(
+            id: 'old1',
+            text: '**Scheduled**\n- **Drink Water & Desk Stretch**',
+            isUser: false,
+            timestamp: DateTime.now(),
+          ),
+        ],
+      )) {
+        if (ev.tokenDelta != null) tokens.add(ev.tokenDelta!);
+      }
+      expect(tokens.join(), 'All good, ready.');
+      expect(capturedBody, isNotNull);
+      expect(capturedBody!, isNot(contains('Drink Water & Desk Stretch')));
+      final decoded = jsonDecode(capturedBody!) as Map<String, dynamic>;
+      expect(decoded['generationConfig']?['thinkingConfig'], isNull);
+    });
+  });
+
+  group('v2.0.2 UI, AM/PM, Google Sign-In & Hidden Log', () {
+    testWidgets('HomeScreen shows single clean Quick Actions block and optional briefing prompt',
+        (tester) async {
+      final h = _TestHarness();
+      await tester.pumpWidget(h.wrap(const HomeScreen(), themeMode: ThemeMode.dark));
+      await tester.pump(const Duration(milliseconds: 450));
+
+      expect(find.text('Quick Actions'), findsOneWidget);
+      expect(find.text('Check emails'), findsOneWidget);
+      expect(find.text("Today's plan"), findsOneWidget);
+      expect(find.text('New task'), findsOneWidget);
+      expect(find.text('My routines'), findsOneWidget);
+      expect(find.text('Add a daily briefing'), findsOneWidget);
+      expect(find.textContaining('SQLite'), findsNothing);
+    });
+
+    testWidgets('TasksScreen empty state offers Add a daily briefing and TaskCard displays AM/PM',
+        (tester) async {
+      final h = _TestHarness();
+      await tester.pumpWidget(h.wrap(const TasksScreen()));
+      await tester.pump(const Duration(milliseconds: 450));
+
+      expect(find.text('Nothing queued here'), findsOneWidget);
+      expect(find.text('Add a daily briefing'), findsOneWidget);
+
+      await tester.pumpWidget(h.wrap(
+        Scaffold(
+          body: TaskCard(
+            task: ScheduledTask(
+              id: 't1',
+              title: 'Evening Gym',
+              description: 'Leg day',
+              triggerType: 'time',
+              scheduleType: 'daily',
+              timeOfDay: '19:30',
+              isActive: true,
+            ),
+          ),
+        ),
+      ));
+      await tester.pump();
+      expect(find.text('Daily • 7:30 PM'), findsOneWidget);
+    });
+
+    testWidgets('Onboarding name guard & Google Sign-In flow & Settings 7-tap hidden diagnostic log',
+        (tester) async {
+      final h = _TestHarness();
+      await tester.pumpWidget(h.wrap(const OnboardingScreen()));
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(find.text('Meet Iky'), findsOneWidget);
+
+      // Step 2: Name starts EMPTY, Skip hidden, Continue disabled until valid name entered
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      expect(find.text('What should I call you?'), findsOneWidget);
+      expect(find.text('Skip'), findsNothing);
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      expect(find.text('What should I call you?'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField).first, 'Alex');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      expect(find.text('Continue with Google'), findsOneWidget);
+      expect(find.text('Use an app password instead'), findsOneWidget);
+
+      // Open Settings and verify My voice, 24h toggle, Version 2.0.3 & 7-tap hidden log
+      DiagnosticLogService.instance.log('Chat', 'Sample hidden diagnostic');
+      await tester.pumpWidget(h.wrap(const SettingsScreen()));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('My voice'), findsOneWidget);
+      expect(find.text('Alice'), findsOneWidget);
+      expect(find.text('56AoDkrOh6qfVPDXZ7Pt'), findsNothing);
+
+      await tester.drag(find.byType(ListView), const Offset(0, -600));
+      await tester.pumpAndSettle();
+      expect(find.text('24-hour time'), findsOneWidget);
+
+      await tester.drag(find.byType(ListView), const Offset(0, -1400));
+      await tester.pumpAndSettle();
+      expect(find.text('Version 2.0.3'), findsOneWidget);
+      expect(find.text('Check for updates'), findsOneWidget);
+      expect(find.text('Diagnostic & Task Audit'), findsNothing);
+
+      for (int i = 0; i < 7; i++) {
+        await tester.tap(find.text('Version 2.0.3'));
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('Diagnostic & Task Audit'), findsOneWidget);
+    });
+
+    testWidgets('ChatScreen, ChatBubble, Pressable & VoiceOrbWidget render cleanly',
+        (tester) async {
+      final h = _TestHarness();
+      await tester.pumpWidget(h.wrap(
+        Scaffold(
+          body: ChatBubble(
+            message: ChatMessage(
+              id: 'm1',
+              text: '### Today\n- **Focus** block',
+              isUser: false,
+              timestamp: DateTime(2026, 12, 6, 14, 15),
+              toolCalls: const ['list_tasks'],
+            ),
+          ),
+        ),
+      ));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(MarkdownBody), findsOneWidget);
+      expect(find.text('2:15 PM'), findsOneWidget);
+      expect(find.text('list_tasks'), findsNothing);
+
+      await tester.pumpWidget(h.wrap(const ChatScreen()));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('Iky'), findsOneWidget);
+      expect(find.text('Online'), findsOneWidget);
+
+      bool tapped = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                Pressable(
+                  onTap: () => tapped = true,
+                  child: const Padding(
+                    padding: EdgeInsets.all(14),
+                    child: Text('Tap Target'),
+                  ),
+                ),
+                const VoiceOrbWidget(isListening: false, isSpeaking: true),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.tap(find.text('Tap Target'));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tapped, isTrue);
+      expect(find.text('Iky is speaking...'), findsOneWidget);
+    });
+  });
+
+  group('v2.0.3 Name Editor, Email HTTP 400 Fix, Audit & Updater', () {
+    test('Name validation enforces 1..24 Unicode letters/spaces/hyphens/apostrophes', () {
+      expect(SettingsProvider.validateName(''), isNotNull);
+      expect(SettingsProvider.validateName('   '), isNotNull);
+      expect(SettingsProvider.validateName('Sakuta12'), isNotNull);
+      expect(SettingsProvider.validateName('Alex!'), isNotNull);
+      expect(SettingsProvider.validateName('A' * 25), isNotNull);
+
+      expect(SettingsProvider.validateName('Sakuta'), isNull);
+      expect(SettingsProvider.validateName('Jean-Luc'), isNull);
+      expect(SettingsProvider.validateName("O'Connor"), isNull);
+      expect(SettingsProvider.validateName('さくら'), isNull);
+    });
+
+    test('Profile rename & pronunciation invalidates TTS cache and updates speech/chat live', () async {
+      final spokenTexts = <String>[];
+      final ttsClient = MockClient((req) async {
+        if (req.url.path.contains('/text-to-speech/')) {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          spokenTexts.add((body['text'] ?? '').toString());
+          return http.Response.bytes(List<int>.filled(128, 2), 200);
+        }
+        return http.Response('{}', 200);
+      });
+
+      final h = _TestHarness(httpClient: ttsClient);
+      h.secrets.setTestOverrides(elevenLabsKey: 'sk_test');
+      await h.settings.setProfileName(name: 'OldName');
+      expect(h.settings.userName, 'OldName');
+
+      await h.settings.setProfileName(
+        name: 'Sakuta',
+        pronunciation: 'Sah-koo-tah',
+      );
+      expect(h.settings.userName, 'Sakuta');
+      expect(h.settings.spokenName, 'Sah-koo-tah');
+      expect(h.chat.messages.first.text, contains('Sakuta'));
+      expect(h.chat.messages.first.text, isNot(contains('OldName')));
+
+      final b = await h.briefing.buildTodayBriefing(
+        userName: h.settings.userName,
+        spokenName: h.settings.spokenName,
+      );
+      expect(b.speechText, contains('Sah-koo-tah'));
+      expect(b.speechText, isNot(contains('OldName')));
+
+      await h.voice.speak(
+        "Hello ${h.settings.spokenName}, I'm Iky.",
+        isPreview: true,
+      );
+      await Future.delayed(const Duration(milliseconds: 80));
+      expect(spokenTexts, isNotEmpty);
+      expect(spokenTexts.last, contains('Sah-koo-tah'));
+      expect(h.voice.lastSynthesizedText, contains('Sah-koo-tah'));
+    });
+
+    test('GeminiAgentService preserves thoughtSignature & functionCall.id on email tool calls (HTTP 400 fix)', () async {
+      int stepCall = 0;
+      Map<String, dynamic>? secondStepPayload;
+      final client = MockClient.streaming((req, bodyStream) async {
+        if (req.url.path.endsWith('/models')) {
+          return http.StreamedResponse(
+            Stream.value(utf8.encode(jsonEncode({
+              'models': [
+                {
+                  'name': 'models/gemini-2.5-flash',
+                  'supportedGenerationMethods': ['generateContent'],
+                }
+              ]
+            }))),
+            200,
+          );
+        }
+        stepCall++;
+        final bodyStr = await bodyStream.bytesToString();
+        if (stepCall == 1) {
+          final sse = 'data: ${jsonEncode({
+                'candidates': [
+                  {
+                    'content': {
+                      'parts': [
+                        {
+                          'functionCall': {
+                            'id': 'call_email_1',
+                            'name': 'read_unread_emails',
+                            'args': {'max_results': 5}
+                          },
+                          'thoughtSignature': 'sig_abc_123'
+                        }
+                      ]
+                    }
+                  }
+                ]
+              })}\n\n';
+          return http.StreamedResponse(Stream.value(utf8.encode(sse)), 200);
+        }
+        secondStepPayload = jsonDecode(bodyStr) as Map<String, dynamic>;
+        // Simulate real Gemini rejecting if thoughtSignature was stripped
+        final contents = secondStepPayload!['contents'] as List;
+        final modelTurn = contents[contents.length - 2] as Map<String, dynamic>;
+        final modelPart = (modelTurn['parts'] as List).first as Map<String, dynamic>;
+        if (modelPart['thoughtSignature'] != 'sig_abc_123') {
+          return http.StreamedResponse(
+            Stream.value(utf8.encode('{"error":"missing thought_signature"}')),
+            400,
+          );
+        }
+        final sse = 'data: ${jsonEncode({
+              'candidates': [
+                {
+                  'content': {
+                    'parts': [
+                      {'text': 'Your inbox is clear.'}
+                    ]
+                  }
+                }
+              ]
+            })}\n\n';
+        return http.StreamedResponse(Stream.value(utf8.encode(sse)), 200);
+      });
+
+      final h = _TestHarness(httpClient: client);
+      h.secrets.setTestOverrides(geminiKey: 'AIzaTestKey');
+      final res = await h.agent.processMessage(
+        userMessage: 'Summarize my unread emails',
+      );
+      expect(res.reply, contains('inbox is clear'));
+      expect(secondStepPayload, isNotNull);
+    });
+
+    test('One-time tasks move to Completed instead of disappearing & task audit logs every mutation', () async {
+      final h = _TestHarness();
+      await h.db.initialize();
+      final t = await h.db.createTask(
+        title: 'Call dentist',
+        scheduleType: 'one_off',
+        timeOfDay: '15:00',
+        caller: 'test.create',
+      );
+      await h.db.markTaskCompleted(
+        t.id,
+        caller: 'test.fire',
+        reason: 'One-time reminder fired',
+      );
+
+      await h.tasks.loadTasks();
+      expect(h.tasks.tasks.where((x) => x.id == t.id).length, 1);
+      expect(h.tasks.tasks.first.isCompleted, isTrue);
+
+      h.tasks.setFilter('completed');
+      expect(h.tasks.tasks.map((x) => x.title), contains('Call dentist'));
+
+      h.tasks.setFilter('active');
+      expect(h.tasks.tasks, isEmpty);
+
+      final logs = await h.db.listTaskAuditLogs();
+      expect(logs.any((l) => l['action'] == 'create' && l['caller'] == 'test.create'), isTrue);
+      expect(logs.any((l) => l['action'] == 'complete' && l['caller'] == 'test.fire'), isTrue);
+    });
+
+    test('AppUpdaterService compares semver & parses private release assets cleanly', () async {
+      expect(AppUpdaterService.compareSemver('v2.0.4', '2.0.3'), greaterThan(0));
+      expect(AppUpdaterService.compareSemver('2.0.3', '2.0.3+203'), 0);
+      expect(AppUpdaterService.compareSemver('2.0.2', '2.0.3'), lessThan(0));
+
+      final fakeRelease = {
+        'tag_name': 'v2.0.4',
+        'body': 'Bug fixes.\nSHA-256: `0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`',
+        'assets': [
+          {
+            'name': 'IkyBot-x86_64.apk',
+            'url': 'https://api.github.com/repos/u/r/releases/assets/1',
+            'size': 22000000,
+          },
+          {
+            'name': 'IkyBot-arm64-v8a-2.0.4.apk',
+            'url': 'https://api.github.com/repos/u/r/releases/assets/2',
+            'size': 21000000,
+          },
+        ],
+      };
+
+      final client = MockClient((req) async {
+        expect(req.headers['Authorization'], 'Bearer github_pat_test');
+        return http.Response(jsonEncode(fakeRelease), 200);
+      });
+      final h = _TestHarness(httpClient: client);
+      h.secrets.setTestOverrides(
+        githubRepo: 'u/r',
+        githubToken: 'github_pat_test',
+      );
+      final hasUpdate = await h.updater.checkForUpdate();
+      expect(hasUpdate, isTrue);
+      expect(h.updater.latestRelease?.assetName, 'IkyBot-arm64-v8a-2.0.4.apk');
+      expect(
+        h.updater.latestRelease?.expectedSha256,
+        '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      );
+    });
+
+    testWidgets('Settings Profile Edit sheet validates 1..24 chars & saves name with confirmation',
+        (tester) async {
+      final h = _TestHarness();
+      await tester.pumpWidget(h.wrap(const SettingsScreen()));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Edit'));
+      await tester.pumpAndSettle();
+      expect(find.text('Edit Profile'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField).first, 'Sakuta12');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('letters, spaces'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField).first, 'Sakuta');
+      await tester.enterText(find.byType(TextField).last, 'Sah-koo-tah');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+
+      expect(h.settings.userName, 'Sakuta');
+      expect(h.settings.userPronunciation, 'Sah-koo-tah');
+      expect(find.text("Done - I'll call you Sakuta"), findsOneWidget);
+    });
+  });
+}
