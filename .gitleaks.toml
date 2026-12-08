@@ -1,0 +1,46 @@
+title = "Iky gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "gemini-api-key"
+description = "Google / Gemini API Key"
+regex = '''AIza[0-9A-Za-z_-]{20,}'''
+tags = ["key", "gemini"]
+
+[[rules]]
+id = "elevenlabs-api-key"
+description = "ElevenLabs API Key"
+regex = '''sk_[0-9A-Za-z]{24,}'''
+tags = ["key", "elevenlabs"]
+
+[[rules]]
+id = "gmail-app-password-assignment"
+description = "Gmail App Password literal assignment"
+regex = '''(?i)GMAIL_APP_PASSWORD\s*[=:]\s*["']?[a-z]{4}\s*[a-z]{4}\s*[a-z]{4}\s*[a-z]{4}["']?'''
+tags = ["password", "gmail"]
+
+[[rules]]
+id = "iky-proxy-token-assignment"
+description = "Iky Proxy App Token literal assignment"
+regex = '''(?i)(?:IKY_PROXY_TOKEN|PROXY_TOKEN)\s*[=:]\s*["']?[A-Za-z0-9_-]{24,}["']?'''
+tags = ["token", "proxy"]
+
+[allowlist]
+description = "Allow safe example templates, test fixtures, and Android applicationId"
+paths = [
+  '''^app/env\.example\.json$''',
+  '''^app/android/key\.properties\.example$''',
+  '''^app/test/.*\.dart$''',
+  '''^docs/.*\.md$''',
+  '''^\.gitleaks\.toml$''',
+]
+regexes = [
+  '''com\.bhargava\.iky''',
+  '''your-gemini-api-key-here''',
+  '''your-elevenlabs-api-key-here''',
+  '''your-proxy-app-token-here''',
+  '''your-keystore-password''',
+  '''your-key-password''',
+]

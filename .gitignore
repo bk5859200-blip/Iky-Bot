@@ -2,6 +2,8 @@
 .env
 *.env
 !*.env.example
+.dev.vars
+proxy/.dev.vars
 env.json
 app/env.json
 !app/env.example.json
@@ -12,6 +14,7 @@ token.json
 *firebase*.json
 *service-account*.json
 serviceAccountKey*.json
+google-services.json
 app/android/app/google-services.json
 app/ios/Runner/GoogleService-Info.plist
 
@@ -27,12 +30,14 @@ app/android/local.properties
 
 # Databases, Audio Cache & Logs
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 *.log
 tts_cache/
 
-# Flutter & Android Build Artifacts
+# Flutter, Worker & Android Build Artifacts
 build/
 app/build/
 app/.dart_tool/
@@ -43,6 +48,8 @@ app/android/build/
 app/android/.gradle/
 app/android/.kotlin/
 app/android/.cxx/
+proxy/node_modules/
+proxy/.wrangler/
 *.apk
 *.aab
 *.symbols
