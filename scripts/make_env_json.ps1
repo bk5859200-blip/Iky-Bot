@@ -1,9 +1,23 @@
 param(
-    [string]$EnvPath = (Join-Path (Split-Path -Parent $PSScriptRoot) "backend\.env"),
-    [string]$OutPath = (Join-Path (Split-Path -Parent $PSScriptRoot) "frontend\env.json")
+    [string]$EnvPath = "",
+    [string]$OutPath = (Join-Path (Split-Path -Parent $PSScriptRoot) "app\env.json")
 )
 
 $ErrorActionPreference = "Stop"
+
+$RootDir = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($EnvPath)) {
+    $Candidates = @(
+        (Join-Path $RootDir ".env"),
+        (Join-Path $RootDir "app\.env")
+    )
+    foreach ($c in $Candidates) {
+        if (Test-Path $c) {
+            $EnvPath = $c
+            break
+        }
+    }
+}
 
 $keys = @(
     "GEMINI_API_KEY",
@@ -20,7 +34,7 @@ foreach ($k in $keys) {
     $map[$k] = ""
 }
 
-if (Test-Path $EnvPath) {
+if (-not [string]::IsNullOrWhiteSpace($EnvPath) -and (Test-Path $EnvPath)) {
     Get-Content -Path $EnvPath -Encoding UTF8 | ForEach-Object {
         $line = $_.Trim()
         if ($line -eq "" -or $line.StartsWith("#")) { return }
@@ -39,7 +53,9 @@ if (Test-Path $EnvPath) {
     }
 }
 
-$map["GEMINI_MODEL"] = "gemini-3.1-flash-lite"
+if ([string]::IsNullOrWhiteSpace($map["GEMINI_MODEL"])) {
+    $map["GEMINI_MODEL"] = "gemini-3.1-flash-lite"
+}
 
 $json = $map | ConvertTo-Json -Depth 2
 $outDir = Split-Path -Parent $OutPath
