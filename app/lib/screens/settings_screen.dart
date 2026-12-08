@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/task_provider.dart';
@@ -11,9 +10,12 @@ import '../services/calendar_service.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/local_db_service.dart';
 import '../services/local_notification_service.dart';
+import '../services/secret_store_service.dart';
 import '../services/voice_service.dart';
 import '../theme/app_colors.dart';
 import '../utils/time_formatter.dart';
+import '../widgets/api_key_setup_cards.dart';
+import '../widgets/email_setup_card.dart';
 import '../widgets/iky_logo.dart';
 import '../widgets/pressable.dart';
 
@@ -388,17 +390,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     });
   }
 
-  void _showEmailLinkDialog(BuildContext context, IkyPalette pal) {
-    final settings = context.read<SettingsProvider>();
-    final emailCtrl = TextEditingController(text: settings.emailAddress);
-    final pwdCtrl = TextEditingController();
-    bool checking = false;
-    bool signingGoogle = false;
-    bool showAppPassword = false;
-    bool hidePassword = true;
-    String? feedback;
-    bool ok = false;
-
+  void _showAiKeyDialog(BuildContext context, IkyPalette pal) {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -407,214 +399,177 @@ class _SettingsScreenState extends State<SettingsScreen>
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
-      builder: (ctx) => StatefulBuilder(
-        builder: (context, setModal) => Padding(
-          padding: EdgeInsets.fromLTRB(
-            22,
-            20,
-            22,
-            20 + MediaQuery.of(context).viewInsets.bottom,
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.fromLTRB(
+          22,
+          20,
+          22,
+          20 + MediaQuery.of(ctx).viewInsets.bottom,
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Google Gemini Key',
+                    style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w700,
+                      color: pal.textPrimary,
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    icon: const Icon(Icons.close_rounded),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Stored encrypted on this phone. Requests go directly to Google.',
+                style: TextStyle(fontSize: 13.5, color: pal.textSecondary),
+              ),
+              const SizedBox(height: 14),
+              AiKeySetupCard(
+                onVerified: () async {
+                  await Future.delayed(const Duration(milliseconds: 500));
+                  if (ctx.mounted) Navigator.pop(ctx);
+                },
+              ),
+            ],
           ),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Connect Gmail',
-                  style: TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w700,
-                    color: pal.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  'Sign in with Google for instant inbox summaries and replies.',
-                  style: TextStyle(fontSize: 13.5, color: pal.textSecondary),
-                ),
-                const SizedBox(height: 14),
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton.icon(
-                    onPressed: signingGoogle
-                        ? null
-                        : () async {
-                            setModal(() {
-                              signingGoogle = true;
-                              feedback = null;
-                            });
-                            final res = await settings.connectWithGoogle();
-                            setModal(() {
-                              signingGoogle = false;
-                              ok = res.ok;
-                              feedback = res.message;
-                            });
-                            if (res.ok && ctx.mounted) {
-                              await Future.delayed(
-                                  const Duration(milliseconds: 600));
-                              if (ctx.mounted) Navigator.pop(ctx);
-                            }
-                          },
-                    icon: const Icon(Icons.g_mobiledata_rounded, size: 24),
-                    label: Text(signingGoogle
-                        ? 'Connecting...'
-                        : 'Continue with Google'),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Center(
-                  child: TextButton.icon(
-                    onPressed: () =>
-                        setModal(() => showAppPassword = !showAppPassword),
-                    icon: Icon(
-                      showAppPassword
-                          ? Icons.expand_less_rounded
-                          : Icons.expand_more_rounded,
-                      size: 18,
-                    ),
-                    label: const Text('Use an app password instead'),
-                  ),
-                ),
-                if (showAppPassword) ...[
-                  const SizedBox(height: 8),
-                  OutlinedButton.icon(
-                    onPressed: () => launchUrl(
-                      Uri.parse('https://myaccount.google.com/apppasswords'),
-                      mode: LaunchMode.externalApplication,
-                    ),
-                    icon: const Icon(Icons.open_in_new_rounded, size: 16),
-                    label: const Text('Open Google App Passwords'),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: emailCtrl,
-                    keyboardType: TextInputType.emailAddress,
-                    decoration: const InputDecoration(
-                      labelText: 'Gmail address',
-                      hintText: 'you@gmail.com',
+        ),
+      ),
+    );
+  }
+
+  void _showVoiceKeyDialog(BuildContext context, IkyPalette pal) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: pal.bg,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.fromLTRB(
+          22,
+          20,
+          22,
+          20 + MediaQuery.of(ctx).viewInsets.bottom,
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'ElevenLabs Voice Key',
+                    style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w700,
+                      color: pal.textPrimary,
                     ),
                   ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: pwdCtrl,
-                    obscureText: hidePassword,
-                    decoration: InputDecoration(
-                      labelText: '16-character App Password',
-                      hintText: 'xxxx xxxx xxxx xxxx',
-                      suffixIcon: IconButton(
-                        tooltip: hidePassword ? 'Show' : 'Hide',
-                        icon: Icon(
-                          hidePassword
-                              ? Icons.visibility_outlined
-                              : Icons.visibility_off_outlined,
-                        ),
-                        onPressed: () =>
-                            setModal(() => hidePassword = !hidePassword),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton(
-                      onPressed: checking
-                          ? null
-                          : () async {
-                              setModal(() => checking = true);
-                              final res = await settings.verifyAndLinkEmail(
-                                emailCtrl.text,
-                                pwdCtrl.text,
-                              );
-                              setModal(() {
-                                checking = false;
-                                ok = res['ok'] == true;
-                                feedback = (res['message'] ?? '').toString();
-                              });
-                              if (ok && ctx.mounted) {
-                                await Future.delayed(
-                                    const Duration(milliseconds: 600));
-                                if (ctx.mounted) Navigator.pop(ctx);
-                              }
-                            },
-                      child: Text(checking ? 'Verifying...' : 'Verify & Save'),
-                    ),
+                  IconButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    icon: const Icon(Icons.close_rounded),
                   ),
                 ],
-                if (feedback != null) ...[
-                  const SizedBox(height: 10),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(11),
-                    decoration: BoxDecoration(
-                      color: ok ? pal.tealTint : pal.coralTint,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          feedback!,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: pal.textPrimary,
-                          ),
-                        ),
-                        if (!ok && !signingGoogle) ...[
-                          const SizedBox(height: 6),
-                          Row(
-                            children: [
-                              TextButton.icon(
-                                onPressed: () async {
-                                  setModal(() {
-                                    signingGoogle = true;
-                                    feedback = null;
-                                  });
-                                  final res = await settings.connectWithGoogle();
-                                  setModal(() {
-                                    signingGoogle = false;
-                                    ok = res.ok;
-                                    feedback = res.message;
-                                  });
-                                  if (res.ok && ctx.mounted) {
-                                    await Future.delayed(
-                                        const Duration(milliseconds: 600));
-                                    if (ctx.mounted) Navigator.pop(ctx);
-                                  }
-                                },
-                                icon: const Icon(Icons.refresh_rounded, size: 16),
-                                label: const Text('Retry'),
-                              ),
-                              if (!showAppPassword)
-                                TextButton(
-                                  onPressed: () =>
-                                      setModal(() => showAppPassword = true),
-                                  child: const Text('Use app password instead'),
-                                ),
-                            ],
-                          ),
-                        ],
-                      ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Optional. Add your free ElevenLabs key with Text to Speech permission to unlock spoken replies.',
+                style: TextStyle(fontSize: 13.5, color: pal.textSecondary),
+              ),
+              const SizedBox(height: 14),
+              VoiceKeySetupCard(
+                onVerified: () async {
+                  await Future.delayed(const Duration(milliseconds: 500));
+                  if (ctx.mounted) Navigator.pop(ctx);
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showEmailLinkDialog(BuildContext context, IkyPalette pal) {
+    final settings = context.read<SettingsProvider>();
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: pal.bg,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.fromLTRB(
+          22,
+          20,
+          22,
+          20 + MediaQuery.of(ctx).viewInsets.bottom,
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Connect Email',
+                    style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w700,
+                      color: pal.textPrimary,
                     ),
                   ),
-                ],
-                if (settings.emailConnected) ...[
-                  const SizedBox(height: 12),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton(
-                      onPressed: () async {
-                        await settings.disconnectEmail();
-                        if (ctx.mounted) Navigator.pop(ctx);
-                      },
-                      child: const Text('Disconnect',
-                          style: TextStyle(color: AppColors.danger)),
-                    ),
+                  IconButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    icon: const Icon(Icons.close_rounded),
                   ),
                 ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Let Iky summarize unread mail and send replies when you confirm.',
+                style: TextStyle(fontSize: 13.5, color: pal.textSecondary),
+              ),
+              const SizedBox(height: 14),
+              EmailSetupCard(
+                onVerified: () async {
+                  await Future.delayed(const Duration(milliseconds: 500));
+                  if (ctx.mounted) Navigator.pop(ctx);
+                },
+              ),
+              if (settings.emailConnected) ...[
+                const SizedBox(height: 12),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: () async {
+                      await settings.disconnectEmail();
+                      if (ctx.mounted) Navigator.pop(ctx);
+                    },
+                    child: const Text('Disconnect',
+                        style: TextStyle(color: AppColors.danger)),
+                  ),
+                ),
               ],
-            ),
+            ],
           ),
         ),
       ),
@@ -628,6 +583,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     final settings = context.watch<SettingsProvider>();
     final localNotif = context.watch<LocalNotificationService?>();
     final updater = context.watch<AppUpdaterService?>();
+    final secrets = context.watch<SecretStoreService?>();
     final chat = context.read<ChatProvider>();
     final cleanDisplayName = settings.userName.trim();
     final avatarInitial =
@@ -782,54 +738,78 @@ class _SettingsScreenState extends State<SettingsScreen>
                       fontSize: 14,
                       color: pal.textPrimary),
                 ),
+                if (!voice.hasVoiceKey) ...[
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Icon(Icons.lock_outline_rounded,
+                          size: 15, color: pal.textSecondary),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Add a voice key to hear Iky',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: pal.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
                 const SizedBox(height: 10),
                 ...VoiceService.curatedVoices.map((v) {
-                  final sel = voice.selectedVoiceId == v.id;
-                  return Container(
-                    margin: const EdgeInsets.only(bottom: 8),
-                    decoration: BoxDecoration(
-                      color: sel ? pal.tealTint : pal.cardSubtle,
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                          color: sel ? AppColors.pastelTeal : pal.border),
-                    ),
-                    child: Pressable(
-                      onTap: () => voice.selectVoice(v.id),
-                      borderRadius: BorderRadius.circular(14),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 14, vertical: 11),
-                        child: Row(
-                          children: [
-                            Icon(
-                              sel
-                                  ? Icons.radio_button_checked_rounded
-                                  : Icons.radio_button_off_rounded,
-                              size: 20,
-                              color: sel
-                                  ? AppColors.statusActive
-                                  : pal.textTertiary,
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(v.name,
-                                      style: TextStyle(
-                                          fontWeight: FontWeight.w700,
-                                          color: pal.textPrimary)),
-                                  Text(
-                                    v.description,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: pal.textSecondary,
-                                    ),
-                                  ),
-                                ],
+                  final unlocked = voice.hasVoiceKey;
+                  final sel = unlocked && voice.selectedVoiceId == v.id;
+                  return Opacity(
+                    opacity: unlocked ? 1.0 : 0.58,
+                    child: Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      decoration: BoxDecoration(
+                        color: sel ? pal.tealTint : pal.cardSubtle,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                            color: sel ? AppColors.pastelTeal : pal.border),
+                      ),
+                      child: Pressable(
+                        onTap: unlocked ? () => voice.selectVoice(v.id) : null,
+                        borderRadius: BorderRadius.circular(14),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 14, vertical: 11),
+                          child: Row(
+                            children: [
+                              Icon(
+                                !unlocked
+                                    ? Icons.lock_outline_rounded
+                                    : (sel
+                                        ? Icons.radio_button_checked_rounded
+                                        : Icons.radio_button_off_rounded),
+                                size: 20,
+                                color: sel
+                                    ? AppColors.statusActive
+                                    : pal.textTertiary,
                               ),
-                            ),
-                          ],
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(v.name,
+                                        style: TextStyle(
+                                            fontWeight: FontWeight.w700,
+                                            color: pal.textPrimary)),
+                                    Text(
+                                      v.description,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: pal.textSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -839,17 +819,19 @@ class _SettingsScreenState extends State<SettingsScreen>
                 SizedBox(
                   width: double.infinity,
                   child: OutlinedButton.icon(
-                    onPressed: () {
-                      if (voice.isSpeaking) {
-                        voice.stopSpeaking();
-                      } else {
-                        final spoken = settings.spokenName;
-                        final line = spoken.isNotEmpty
-                            ? "Hello $spoken, I'm Iky. Ready whenever you are."
-                            : "Hello, I'm Iky. Ready whenever you are.";
-                        voice.speak(line, isPreview: true);
-                      }
-                    },
+                    onPressed: !voice.hasVoiceKey
+                        ? null
+                        : () {
+                            if (voice.isSpeaking) {
+                              voice.stopSpeaking();
+                            } else {
+                              final spoken = settings.spokenName;
+                              final line = spoken.isNotEmpty
+                                  ? "Hello $spoken, I'm Iky. Ready whenever you are."
+                                  : "Hello, I'm Iky. Ready whenever you are.";
+                              voice.speak(line, isPreview: true);
+                            }
+                          },
                     icon: Icon(voice.isSpeaking
                         ? Icons.stop_rounded
                         : Icons.play_arrow_rounded),
@@ -1007,12 +989,109 @@ class _SettingsScreenState extends State<SettingsScreen>
 
           const SizedBox(height: 22),
 
-          // 5. CONNECTED ACCOUNTS
-          _sectionTitle(pal, 'Connected Accounts'),
+          // 5. CONNECTIONS
+          _sectionTitle(pal, 'Connections'),
           _card(
             pal,
             child: Column(
               children: [
+                // AI (Gemini)
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                          color: pal.purpleTint, shape: BoxShape.circle),
+                      child: Icon(Icons.auto_awesome_rounded,
+                          color: pal.textPrimary),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('AI (Gemini)',
+                              style: TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: pal.textPrimary)),
+                          Text(
+                            (secrets?.hasGemini ?? false)
+                                ? 'Connected (${secrets!.maskedGeminiKey})'
+                                : 'Not connected',
+                            style: TextStyle(
+                                fontSize: 12.5,
+                                color: (secrets?.hasGemini ?? false)
+                                    ? AppColors.statusActive
+                                    : pal.textSecondary),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if ((secrets?.hasGemini ?? false) &&
+                        !(secrets?.hasProxy ?? false))
+                      TextButton(
+                        onPressed: () async {
+                          await secrets?.removeGeminiApiKey();
+                        },
+                        child: const Text('Remove',
+                            style: TextStyle(color: AppColors.danger)),
+                      ),
+                    OutlinedButton(
+                      onPressed: () => _showAiKeyDialog(context, pal),
+                      child: Text((secrets?.hasGemini ?? false)
+                          ? 'Change key'
+                          : 'Add key'),
+                    ),
+                  ],
+                ),
+                Divider(color: pal.border, height: 24),
+                // Voice (ElevenLabs)
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                          color: pal.tealTint, shape: BoxShape.circle),
+                      child: Icon(Icons.record_voice_over_rounded,
+                          color: pal.textPrimary),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Voice (ElevenLabs)',
+                              style: TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: pal.textPrimary)),
+                          Text(
+                            voice.hasVoiceKey
+                                ? 'Connected (${secrets?.maskedElevenLabsKey ?? 'saved'})'
+                                : 'Not connected (text-only mode)',
+                            style: TextStyle(
+                                fontSize: 12.5,
+                                color: voice.hasVoiceKey
+                                    ? AppColors.statusActive
+                                    : pal.textSecondary),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (voice.hasVoiceKey && !(secrets?.hasProxy ?? false))
+                      TextButton(
+                        onPressed: () async {
+                          await secrets?.removeElevenLabsApiKey();
+                        },
+                        child: const Text('Remove',
+                            style: TextStyle(color: AppColors.danger)),
+                      ),
+                    OutlinedButton(
+                      onPressed: () => _showVoiceKeyDialog(context, pal),
+                      child: Text(voice.hasVoiceKey ? 'Change' : 'Add key'),
+                    ),
+                  ],
+                ),
+                Divider(color: pal.border, height: 24),
                 Row(
                   children: [
                     Container(
@@ -1121,36 +1200,38 @@ class _SettingsScreenState extends State<SettingsScreen>
                         ),
                       ],
                     ),
-                    const SizedBox(height: 8),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: TextButton.icon(
-                        onPressed: _googleCalendarBusy
-                            ? null
-                            : () => _handleGoogleCalendarTap(settings),
-                        icon: _googleCalendarBusy
-                            ? const SizedBox(
-                                width: 14,
-                                height: 14,
-                                child:
-                                    CircularProgressIndicator(strokeWidth: 2),
-                              )
-                            : Icon(
-                                settings.googleCalendarConnected
-                                    ? Icons.check_circle_rounded
-                                    : Icons.g_mobiledata_rounded,
-                                size: 20,
-                                color: settings.googleCalendarConnected
-                                    ? AppColors.statusActive
-                                    : pal.textPrimary,
-                              ),
-                        label: Text(
-                          settings.googleCalendarConnected
-                              ? 'Google Calendar Connected'
-                              : 'Use my Google Calendar',
+                    if (settings.hasGoogleClientId) ...[
+                      const SizedBox(height: 8),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton.icon(
+                          onPressed: _googleCalendarBusy
+                              ? null
+                              : () => _handleGoogleCalendarTap(settings),
+                          icon: _googleCalendarBusy
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                      strokeWidth: 2),
+                                )
+                              : Icon(
+                                  settings.googleCalendarConnected
+                                      ? Icons.check_circle_rounded
+                                      : Icons.g_mobiledata_rounded,
+                                  size: 20,
+                                  color: settings.googleCalendarConnected
+                                      ? AppColors.statusActive
+                                      : pal.textPrimary,
+                                ),
+                          label: Text(
+                            settings.googleCalendarConnected
+                                ? 'Google Calendar Connected'
+                                : 'Use my Google Calendar',
+                          ),
                         ),
                       ),
-                    ),
+                    ],
                     if (_calendarFeedback != null)
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
@@ -1403,12 +1484,17 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 color: pal.textPrimary,
                               ),
                             ),
-                            const SizedBox(height: 2),
+                            const SizedBox(height: 3),
                             Text(
-                              'Download the newest IkyBot APK there, then tap it to install.',
+                              updater.statusMessage,
                               style: TextStyle(
                                 fontSize: 12.5,
-                                color: pal.textSecondary,
+                                fontWeight: updater.hasAvailableUpdate
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                                color: updater.hasAvailableUpdate
+                                    ? AppColors.statusActive
+                                    : pal.textSecondary,
                               ),
                             ),
                           ],
@@ -1416,22 +1502,99 @@ class _SettingsScreenState extends State<SettingsScreen>
                       ),
                       const SizedBox(width: 10),
                       OutlinedButton(
-                        onPressed: () async {
-                          final ok = await updater.openReleasesPage();
-                          if (!ok && context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text(
-                                  "Couldn't open your browser right now.",
-                                ),
-                              ),
-                            );
-                          }
-                        },
-                        child: const Text('Check for updates'),
+                        onPressed:
+                            updater.status == UpdateCheckStatus.checking
+                                ? null
+                                : () => updater.checkForUpdates(
+                                      forceRefresh: true,
+                                    ),
+                        child: updater.status == UpdateCheckStatus.checking
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2),
+                              )
+                            : const Text('Check for updates'),
                       ),
                     ],
                   ),
+                  if (updater.hasAvailableUpdate &&
+                      updater.latestRelease != null) ...[
+                    if (updater.latestRelease!.releaseNotes.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(11),
+                        decoration: BoxDecoration(
+                          color: pal.cardSubtle,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: pal.border),
+                        ),
+                        child: Text(
+                          updater.latestRelease!.releaseNotes,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: pal.textSecondary,
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: ElevatedButton(
+                            onPressed: updater.downloadUpdate,
+                            child: const Text('Download update'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: updater.openReleaseNotes,
+                            child: const Text('View release notes'),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (updater.checksumAsset != null) ...[
+                      const SizedBox(height: 6),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          onPressed: () async {
+                            final sum = await updater.fetchChecksumText();
+                            if (sum != null && sum.isNotEmpty) {
+                              await Clipboard.setData(
+                                ClipboardData(text: sum),
+                              );
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                      content: Text('Checksum copied')),
+                                );
+                              }
+                            }
+                          },
+                          icon: const Icon(Icons.copy_rounded, size: 15),
+                          label: const Text('Copy checksum'),
+                        ),
+                      ),
+                    ],
+                  ],
+                  if (updater.downloadHint != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      updater.downloadHint!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: pal.textSecondary,
+                        height: 1.35,
+                      ),
+                    ),
+                  ],
                 ],
                 const SizedBox(height: 14),
                 SizedBox(
@@ -1484,28 +1647,28 @@ class _SettingsScreenState extends State<SettingsScreen>
                 pal,
                 Icons.chat_bubble_outline_rounded,
                 'Chat messages',
-                'Message text goes to Google Gemini for answers and assistant actions.',
+                'Messages go to Google Gemini using your own API key for answers and assistant actions.',
               ),
               const SizedBox(height: 12),
               _privacyInfoRow(
                 pal,
                 Icons.record_voice_over_outlined,
                 'Voice replies',
-                'Only the text of replies goes to ElevenLabs to generate spoken audio.',
+                'Reply text goes to ElevenLabs only if you add an optional voice key.',
               ),
               const SizedBox(height: 12),
               _privacyInfoRow(
                 pal,
                 Icons.mail_outline_rounded,
                 'Email & calendar content',
-                'Email and calendar content is read on the phone and only sent to Gemini when you ask about it.',
+                'Email and calendar content is read on your phone and sent to Gemini only when you ask about it.',
               ),
               const SizedBox(height: 12),
               _privacyInfoRow(
                 pal,
                 Icons.lock_outline_rounded,
                 'Everything else stays on your phone',
-                'Nothing else leaves the phone — no analytics, no tracking, and no ads.',
+                'No analytics, no ads, and no Iky server — everything stays encrypted on your phone.',
               ),
               const SizedBox(height: 18),
               SizedBox(

@@ -7,6 +7,7 @@ import 'package:quick_actions/quick_actions.dart';
 import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/task_provider.dart';
+import '../services/app_updater_service.dart';
 import '../services/briefing_service.dart';
 import '../services/google_auth_service.dart';
 import '../services/local_notification_service.dart';
@@ -191,6 +192,7 @@ class _MainNavigationState extends State<MainNavigation>
   @override
   Widget build(BuildContext context) {
     final pal = IkyPalette.of(context);
+    final updater = context.watch<AppUpdaterService?>();
     final List<Widget> screens = [
       HomeScreen(onNavigateTab: _onTabSelected),
       const ChatScreen(),
@@ -291,12 +293,32 @@ class _MainNavigationState extends State<MainNavigation>
                                     scale: active ? 1.06 : 0.96,
                                     duration: const Duration(milliseconds: 220),
                                     curve: Curves.easeOutBack,
-                                    child: Icon(
-                                      item.icon,
-                                      size: 20,
-                                      color: active
-                                          ? pal.pillFg
-                                          : pal.textSecondary,
+                                    child: Stack(
+                                      clipBehavior: Clip.none,
+                                      children: [
+                                        Icon(
+                                          item.icon,
+                                          size: 20,
+                                          color: active
+                                              ? pal.pillFg
+                                              : pal.textSecondary,
+                                        ),
+                                        if (index == 3 &&
+                                            (updater?.hasAvailableUpdate ??
+                                                false))
+                                          Positioned(
+                                            right: -3,
+                                            top: -2,
+                                            child: Container(
+                                              width: 8,
+                                              height: 8,
+                                              decoration: const BoxDecoration(
+                                                color: AppColors.danger,
+                                                shape: BoxShape.circle,
+                                              ),
+                                            ),
+                                          ),
+                                      ],
                                     ),
                                   ),
                                   if (active) ...[

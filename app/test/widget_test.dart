@@ -3,10 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:iky_bot/models/chat_message.dart';
 import 'package:iky_bot/models/scheduled_task.dart';
@@ -34,6 +36,7 @@ import 'package:iky_bot/services/voice_service.dart';
 import 'package:iky_bot/theme/app_theme.dart';
 import 'package:iky_bot/utils/time_formatter.dart';
 import 'package:iky_bot/widgets/chat_bubble.dart';
+import 'package:iky_bot/widgets/email_setup_card.dart';
 import 'package:iky_bot/widgets/pressable.dart';
 import 'package:iky_bot/widgets/task_card.dart';
 import 'package:iky_bot/widgets/voice_orb_widget.dart';
@@ -80,7 +83,8 @@ class _TestHarness {
     notifications = LocalNotificationService(skipPlatformInit: true);
     updater = AppUpdaterService(
       skipPlatformInit: true,
-      versionOverride: '2.0.5',
+      versionOverride: '2.0.4',
+      httpClient: httpClient,
       launchUrlOverride: launchUrlOverride,
     );
     agent = GeminiAgentService(
@@ -132,6 +136,7 @@ class _TestHarness {
       providers: [
         ChangeNotifierProvider.value(value: secrets),
         ChangeNotifierProvider.value(value: updater),
+        Provider.value(value: agent),
         Provider.value(value: db),
         Provider.value(value: email),
         Provider.value(value: calendar),
@@ -443,8 +448,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Continue'));
       await tester.pumpAndSettle();
-      expect(find.text('Continue with Google'), findsOneWidget);
-      expect(find.text('Use an app password instead'), findsOneWidget);
+      expect(find.text('Connect your AI'), findsOneWidget);
+      expect(find.text('Open Google AI Studio'), findsOneWidget);
 
       // Open Settings and verify only Alice/Lily/Sarah, 24h toggle, neutral Updater & 7-tap hidden log
       DiagnosticLogService.instance.log('Chat', 'Sample hidden diagnostic');
@@ -460,18 +465,12 @@ void main() {
 
       await tester.drag(find.byType(ListView), const Offset(0, -1400));
       await tester.pumpAndSettle();
-      expect(find.text('Version 2.0.5'), findsOneWidget);
-      expect(
-        find.text(
-          'Download the newest IkyBot APK there, then tap it to install.',
-        ),
-        findsOneWidget,
-      );
+      expect(find.text('Version 2.0.4'), findsOneWidget);
       expect(find.text('Check for updates'), findsOneWidget);
       expect(find.text('Diagnostic & Task Audit'), findsNothing);
 
       for (int i = 0; i < 7; i++) {
-        await tester.tap(find.text('Version 2.0.5'));
+        await tester.tap(find.text('Version 2.0.4'));
       }
       await tester.pumpAndSettle();
       expect(find.text('Diagnostic & Task Audit'), findsOneWidget);
@@ -655,6 +654,10 @@ void main() {
 
       final h = _TestHarness(httpClient: client);
       h.secrets.setTestOverrides(geminiKey: 'AIzaTestKey');
+      await h.secrets.saveGoogleAccount(
+        email: 'test@example.com',
+        accessToken: 'tok',
+      );
       final res = await h.agent.processMessage(
         userMessage: 'Summarize my unread emails',
       );
@@ -758,7 +761,23 @@ void main() {
       );
 
       Uri? openedUri;
+      final client = MockClient((req) async {
+        if (req.url.path.endsWith('/releases/latest')) {
+          return http.Response(
+            jsonEncode({
+              'tag_name': 'v2.0.4',
+              'body': 'Initial public release',
+              'html_url':
+                  'https://github.com/bk5859200-blip/Iky-Bot/releases/latest',
+              'assets': [],
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 404);
+      });
       final h = _TestHarness(
+        httpClient: client,
         launchUrlOverride: (uri) async {
           openedUri = uri;
           return true;
@@ -773,16 +792,13 @@ void main() {
         scrollable: find.byType(Scrollable).first,
       );
       await tester.pumpAndSettle();
-      expect(
-        find.text('Download the newest IkyBot APK there, then tap it to install.'),
-        findsOneWidget,
-      );
       await tester.tap(find.text('Check for updates'));
       await tester.pumpAndSettle();
       expect(
-        openedUri.toString(),
-        'https://github.com/bk5859200-blip/Iky-Bot/releases/latest',
+        find.text("You're on the latest version (v2.0.4)."),
+        findsOneWidget,
       );
+      expect(openedUri, isNull);
 
       final convId = await h.db.appendSystemChatMessage(
         text: 'Reminder: Math - WORK DONE ??',
@@ -885,13 +901,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.text(
-          'Message text goes to Google Gemini for answers and assistant actions.',
+          'Messages go to Google Gemini using your own API key for answers and assistant actions.',
         ),
         findsOneWidget,
       );
       expect(
         find.text(
-          'Nothing else leaves the phone — no analytics, no tracking, and no ads.',
+          'No analytics, no ads, and no Iky server — everything stays encrypted on your phone.',
         ),
         findsOneWidget,
       );
@@ -1018,6 +1034,755 @@ void main() {
           'https://iky-proxy.example.workers.dev/tts',
         ]),
       );
+    });
+  });
+
+  group('Phase 1 - Keys Out of the Build', () {
+    testWidgets('Public build compiles with zero key defines and reads keys from secure storage across isolates',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      final store = SecretStoreService();
+      await store.initialize();
+      expect(store.hasCompiledKeyDefines, isFalse);
+      expect(store.hasGoogleClientIdDefine, isFalse);
+      expect(await store.readSecret(SecretKeyType.geminiApiKey), isEmpty);
+      expect(await store.readSecret(SecretKeyType.elevenLabsApiKey), isEmpty);
+
+      await store.saveGeminiApiKey('  "AIzaTestKey1234567890" \n');
+      await store.saveElevenLabsApiKey(" 'sk_testKey1234567890' ");
+      expect(store.maskedGeminiKey, 'AIza••••7890');
+      expect(store.maskedElevenLabsKey, 'sk_t••••7890');
+
+      // Fresh isolate instance (like Alarm / WorkManager) reads stored keys async
+      final alarmIsolateStore = SecretStoreService();
+      expect(
+        await AlarmAudioService.readKeyInAlarmIsolate(
+          SecretKeyType.geminiApiKey,
+          secrets: alarmIsolateStore,
+        ),
+        'AIzaTestKey1234567890',
+      );
+      expect(
+        await AlarmAudioService.readKeyInAlarmIsolate(
+          SecretKeyType.elevenLabsApiKey,
+          secrets: alarmIsolateStore,
+        ),
+        'sk_testKey1234567890',
+      );
+    });
+  });
+
+  group('Phase 2 - Onboarding: Connect Gemini', () {
+    testWidgets('verifyAndSaveApiKey maps all error states and saves trimmed key via header only',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+
+      String mode = '200';
+      Uri? seenUri;
+      Map<String, String>? seenHeaders;
+      final client = MockClient((req) async {
+        seenUri = req.url;
+        seenHeaders = req.headers;
+        if (mode == '200') {
+          return http.Response(
+            jsonEncode({
+              'models': [
+                {
+                  'name': 'models/gemini-3.5-flash-lite',
+                  'supportedGenerationMethods': ['generateContent'],
+                }
+              ],
+            }),
+            200,
+          );
+        }
+        if (mode == '401') return http.Response('{"error":"API_KEY_INVALID"}', 401);
+        if (mode == '403') return http.Response('{"error":"PERMISSION_DENIED"}', 403);
+        if (mode == '429') return http.Response('{"error":"RESOURCE_EXHAUSTED"}', 429);
+        if (mode == 'offline') throw const SocketException('No route');
+        if (mode == 'timeout') throw TimeoutException('Timed out');
+        return http.Response('error', 500);
+      });
+
+      final h = _TestHarness(httpClient: client);
+      await h.secrets.initialize();
+
+      mode = '401';
+      var res = await h.agent.verifyAndSaveApiKey('AIzaBadKey');
+      expect(res.ok, isFalse);
+      expect(res.kind, 'invalid');
+
+      mode = '403';
+      res = await h.agent.verifyAndSaveApiKey('AQ.PermDenied');
+      expect(res.ok, isFalse);
+      expect(res.kind, 'permission');
+
+      mode = '429';
+      res = await h.agent.verifyAndSaveApiKey('AIzaQuota');
+      expect(res.ok, isFalse);
+      expect(res.kind, 'quota');
+
+      mode = 'offline';
+      res = await h.agent.verifyAndSaveApiKey('AIzaOffline');
+      expect(res.ok, isFalse);
+      expect(res.kind, 'offline');
+
+      mode = 'timeout';
+      res = await h.agent.verifyAndSaveApiKey('AIzaTimeout');
+      expect(res.ok, isFalse);
+      expect(res.kind, 'timeout');
+
+      mode = '200';
+      res = await h.agent.verifyAndSaveApiKey('  "AQ.ValidGeminiKey12345" \n');
+      expect(res.ok, isTrue);
+      expect(res.message, 'Connected');
+      expect(res.model, 'gemini-3.5-flash-lite');
+      expect(seenUri?.queryParameters.containsKey('key'), isFalse);
+      expect(seenHeaders?['x-goog-api-key'], 'AQ.ValidGeminiKey12345');
+      expect(await h.secrets.readSecret(SecretKeyType.geminiApiKey), 'AQ.ValidGeminiKey12345');
+      expect(h.secrets.geminiModel, 'gemini-3.5-flash-lite');
+      await tester.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets('Onboarding Connect AI blocks Continue until Verify succeeds and warns softly on unusual prefix',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      final client = MockClient((req) async {
+        if (req.url.path.endsWith('/models')) {
+          return http.Response(
+            jsonEncode({
+              'models': [
+                {
+                  'name': 'models/gemini-3.1-flash-lite',
+                  'supportedGenerationMethods': ['generateContent'],
+                }
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 200);
+      });
+
+      final h = _TestHarness(httpClient: client);
+      await h.secrets.initialize();
+      await tester.pumpWidget(h.wrap(const OnboardingScreen()));
+      await tester.pump(const Duration(milliseconds: 450));
+
+      // Step 0 -> Step 1
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).first, 'Alex');
+      await tester.pumpAndSettle();
+
+      // Step 1 -> Step 2 (Connect your AI)
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      expect(find.text('Connect your AI'), findsOneWidget);
+      expect(find.text('Skip'), findsNothing);
+      expect(
+        find.text(
+          'Your key stays on this phone. Requests go straight from your phone to Google.',
+        ),
+        findsOneWidget,
+      );
+
+      // Tapping Continue before verifying stays on Connect your AI
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      expect(find.text('Connect your AI'), findsOneWidget);
+
+      // Enter unusual format -> gentle warning shown, Verify still allowed
+      await tester.enterText(find.byType(TextField).first, 'custom_prefix_key_999');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('usually start with AIza or AQ.'), findsOneWidget);
+
+      // Verify succeeds -> unlocks Continue -> advances to Calendar
+      await tester.tap(find.text('Verify'));
+      await tester.pumpAndSettle();
+      expect(find.text('Connected'), findsOneWidget);
+
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      expect(find.text('See your day at a glance'), findsOneWidget);
+    });
+  });
+
+  group('Phase 3 - Optional ElevenLabs Voice Key', () {
+    testWidgets('VoiceService.verifyAndSaveApiKey maps 401/402/403/429/offline/timeout and unlocks Alice/Lily/Sarah on 200',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+
+      String mode = '200';
+      int requestCount = 0;
+      Uri? seenUri;
+      Map<String, dynamic>? seenBody;
+      final client = MockClient((req) async {
+        requestCount++;
+        seenUri = req.url;
+        seenBody = jsonDecode(req.body) as Map<String, dynamic>;
+        if (mode == '200') {
+          return http.Response.bytes(List<int>.filled(64, 1), 200);
+        }
+        if (mode == '401') return http.Response('unauthorized', 401);
+        if (mode == '402') return http.Response('payment', 402);
+        if (mode == '403') return http.Response('forbidden', 403);
+        if (mode == '429') return http.Response('quota', 429);
+        if (mode == 'offline') throw const SocketException('No route');
+        if (mode == 'timeout') throw TimeoutException('Timed out');
+        return http.Response('error', 500);
+      });
+
+      final h = _TestHarness(httpClient: client);
+      await h.secrets.initialize();
+      expect(h.voice.hasVoiceKey, isFalse);
+
+      // Without a key, regular speak returns quietly with zero network traffic
+      await h.voice.speak('Text only check');
+      expect(requestCount, 0);
+
+      for (final entry in {
+        '401': 'invalid',
+        '402': 'payment',
+        '403': 'permission',
+        '429': 'quota',
+        'offline': 'offline',
+        'timeout': 'timeout',
+      }.entries) {
+        mode = entry.key;
+        final res = await h.voice.verifyAndSaveApiKey('sk_bad_key');
+        expect(res.ok, isFalse);
+        expect(res.kind, entry.value);
+      }
+
+      mode = '200';
+      final okRes = await h.voice.verifyAndSaveApiKey('  "sk_good_key_123456"  ');
+      expect(okRes.ok, isTrue);
+      expect(h.voice.hasVoiceKey, isTrue);
+      expect(seenUri?.toString(),
+          contains('output_format=mp3_22050_32'));
+      expect(seenUri?.toString(),
+          contains(VoiceService.aliceVoiceId));
+      expect(seenBody?['text'], 'Hi');
+      expect(await h.secrets.readSecret(SecretKeyType.elevenLabsApiKey),
+          'sk_good_key_123456');
+
+      await tester.pumpWidget(h.wrap(const SettingsScreen()));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('Add a voice key to hear Iky'), findsNothing);
+      await tester.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets('Settings locks Alice/Lily/Sarah with Add a voice key message when no voice key is saved',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      final h = _TestHarness();
+      await h.secrets.initialize();
+      expect(h.voice.hasVoiceKey, isFalse);
+
+      await tester.pumpWidget(h.wrap(const SettingsScreen()));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('Add a voice key to hear Iky'), findsOneWidget);
+      expect(find.text('Alice'), findsOneWidget);
+      expect(find.text('Lily'), findsOneWidget);
+      expect(find.text('Sarah'), findsOneWidget);
+    });
+  });
+
+  group('Phase 4 - Email Without Google Sign-In', () {
+    testWidgets('EmailService maps all IMAP verification errors and supports custom host/port/SSL',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      final secrets = SecretStoreService();
+      await secrets.initialize();
+
+      String? failWith;
+      String? seenHost;
+      int? seenPort;
+      bool? seenSsl;
+      String? seenPwd;
+      final email = EmailService(
+        secrets,
+        imapProbeOverride: ({
+          required host,
+          required port,
+          required useSsl,
+          required username,
+          required password,
+        }) async {
+          seenHost = host;
+          seenPort = port;
+          seenSsl = useSsl;
+          seenPwd = password;
+          if (failWith != null) throw Exception(failWith);
+          return 12;
+        },
+      );
+
+      failWith = 'AuthenticationFailedException: Invalid credentials';
+      var r = await email.verifyCredentials(
+        address: 'user@gmail.com',
+        appPassword: 'abcd efgh ijkl mnop',
+      );
+      expect(r['ok'], isFalse);
+      expect(r['kind'], 'wrong_password');
+
+      failWith = 'Application-specific password required';
+      r = await email.verifyCredentials(
+        address: 'user@gmail.com',
+        appPassword: 'abcd efgh ijkl mnop',
+      );
+      expect(r['kind'], 'two_step_off');
+
+      failWith = 'IMAP access is disabled for your account';
+      r = await email.verifyCredentials(
+        address: 'user@gmail.com',
+        appPassword: 'abcd efgh ijkl mnop',
+      );
+      expect(r['kind'], 'imap_disabled');
+      expect(r['showGmailImapHelp'], isTrue);
+
+      failWith = 'Workspace admin policy blocked app passwords';
+      r = await email.verifyCredentials(
+        address: 'user@gmail.com',
+        appPassword: 'abcd efgh ijkl mnop',
+      );
+      expect(r['kind'], 'account_blocked');
+
+      failWith = null;
+      r = await email.verifyCredentials(
+        address: 'alex@fastmail.com',
+        appPassword: 'custom-secret',
+        host: 'imap.fastmail.com',
+        port: 993,
+        useSsl: true,
+      );
+      expect(r['ok'], isTrue);
+      expect(seenHost, 'imap.fastmail.com');
+      expect(seenPort, 993);
+      expect(seenSsl, isTrue);
+      expect(seenPwd, 'custom-secret');
+    });
+
+    testWidgets('Public build hides Google Sign-In/Calendar buttons and Chat offers Connect Email when unlinked',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      final h = _TestHarness();
+      await h.secrets.initialize();
+      h.secrets.setTestOverrides(geminiKey: 'AIzaTestKey');
+
+      final emailAsk =
+          await h.agent.processMessage(userMessage: 'Check my unread emails');
+      expect(emailAsk.reply, contains("Email isn't connected yet"));
+      expect(emailAsk.actionType, 'open_email_setup');
+      expect(emailAsk.actionLabel, 'Connect Email');
+
+      await tester.pumpWidget(h.wrap(
+        const Scaffold(
+          body: SingleChildScrollView(
+            padding: EdgeInsets.all(16),
+            child: EmailSetupCard(),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('Continue with Google'), findsNothing);
+      expect(find.text('Turn on 2-Step Verification'), findsOneWidget);
+      expect(find.text('Create an App Password'), findsOneWidget);
+      expect(find.text('Other email provider'), findsOneWidget);
+
+      await tester.pumpWidget(h.wrap(const SettingsScreen()));
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.drag(find.byType(ListView), const Offset(0, -900));
+      await tester.pumpAndSettle();
+      expect(find.text('Use my Google Calendar'), findsNothing);
+    });
+
+    test('Sending email keeps confirmation card when email is connected',
+        () async {
+      final client = MockClient.streaming((req, bodyStream) async {
+        if (req.url.path.endsWith('/models')) {
+          return http.StreamedResponse(
+            Stream.value(utf8.encode(jsonEncode({
+              'models': [
+                {
+                  'name': 'models/gemini-3.1-flash-lite',
+                  'supportedGenerationMethods': ['generateContent'],
+                }
+              ],
+            }))),
+            200,
+          );
+        }
+        final sse = 'data: ${jsonEncode({
+              'candidates': [
+                {
+                  'content': {
+                    'parts': [
+                      {
+                        'functionCall': {
+                          'id': 'call_send_1',
+                          'name': 'send_email',
+                          'args': {
+                            'to': 'friend@example.com',
+                            'subject': 'Hello',
+                            'body': 'Hi there!'
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            })}\n\n';
+        return http.StreamedResponse(Stream.value(utf8.encode(sse)), 200);
+      });
+
+      final h = _TestHarness(httpClient: client);
+      await h.secrets.initialize();
+      h.secrets.setTestOverrides(geminiKey: 'AIzaTestKey');
+      await h.secrets.saveLinkedAccounts(
+        gmailAddress: 'alex@gmail.com',
+        gmailAppPassword: 'abcdefghijklmnop',
+      );
+      final res = await h.agent.processMessage(
+        userMessage: 'Email friend@example.com saying Hello',
+      );
+      expect(res.confirmation, isNotNull);
+      expect(res.confirmation!.actionType, 'send_email');
+    });
+  });
+
+  group('Phase 5 - Settings Connections, Masking & Key Recovery', () {
+    testWidgets('Settings Connections renders AI, Voice, Email, Calendar with masked keys and allows key removal',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      final h = _TestHarness();
+      await h.secrets.initialize();
+      await h.secrets.saveGeminiApiKey('AQ.MySecretGeminiKey9876');
+      await h.secrets.saveElevenLabsApiKey('sk_MySecretElevenKey5432');
+
+      await tester.pumpWidget(h.wrap(const SettingsScreen()));
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.scrollUntilVisible(
+        find.text('Connections'),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Connections'), findsOneWidget);
+
+      await tester.scrollUntilVisible(
+        find.text('Voice (ElevenLabs)'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('AI (Gemini)'), findsOneWidget);
+      expect(find.text('Voice (ElevenLabs)'), findsOneWidget);
+      expect(find.textContaining('AQ.M••••9876'), findsOneWidget);
+      expect(find.textContaining('sk_M••••5432'), findsOneWidget);
+      // Full keys must never appear in widget tree
+      expect(find.textContaining('AQ.MySecretGeminiKey9876'), findsNothing);
+      expect(find.textContaining('sk_MySecretElevenKey5432'), findsNothing);
+
+      // Remove AI key -> status updates to Not connected
+      await tester.ensureVisible(find.text('Remove').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Remove').first);
+      await tester.pumpAndSettle();
+      expect(h.secrets.hasGemini, isFalse);
+      expect(find.text('Not connected'), findsWidgets);
+    });
+
+    test('Mid-use missing or invalid Gemini key in Chat produces friendly recovery action',
+        () async {
+      final client = MockClient.streaming((req, bodyStream) async {
+        if (req.url.path.endsWith('/models')) {
+          return http.StreamedResponse(
+            Stream.value(utf8.encode(jsonEncode({
+              'models': [
+                {
+                  'name': 'models/gemini-3.1-flash-lite',
+                  'supportedGenerationMethods': ['generateContent'],
+                }
+              ],
+            }))),
+            200,
+          );
+        }
+        return http.StreamedResponse(
+          Stream.value(utf8.encode('{"error":"API_KEY_INVALID"}')),
+          401,
+        );
+      });
+
+      final h = _TestHarness(httpClient: client);
+      // Case 1: Key removed mid-use
+      final missingRes = await h.agent.processMessage(userMessage: 'Tell me a joke');
+      expect(missingRes.actionType, 'open_ai_setup');
+      expect(missingRes.actionLabel, 'Fix AI Key');
+
+      // Case 2: Invalid/revoked key returns HTTP 401/403
+      h.secrets.setTestOverrides(geminiKey: 'AIzaRevokedKey12345');
+      final badRes = await h.agent.processMessage(userMessage: 'Tell me a joke');
+      expect(badRes.actionType, 'open_ai_setup');
+      expect(badRes.actionLabel, 'Fix AI Key');
+    });
+
+    test('Delete all my data wipes stored Gemini/ElevenLabs keys cleanly',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      final h = _TestHarness();
+      await h.secrets.initialize();
+      await h.secrets.saveGeminiApiKey('AIzaDeleteMe123456');
+      await h.secrets.saveElevenLabsApiKey('sk_DeleteMe123456');
+      await h.settings.completeOnboarding(name: 'Alex');
+      expect(h.secrets.hasGemini, isTrue);
+      expect(h.secrets.hasElevenLabs, isTrue);
+
+      await h.settings.deleteAllUserData();
+      expect(await h.secrets.readSecret(SecretKeyType.geminiApiKey), isEmpty);
+      expect(await h.secrets.readSecret(SecretKeyType.elevenLabsApiKey), isEmpty);
+      expect(h.settings.onboardingDone, isFalse);
+      expect(h.settings.userName, isEmpty);
+    });
+  });
+
+  group('Phase 6 - GitHub Releases Updater & ABI Selection', () {
+    test('Semantic version comparison and ABI APK asset selection handle all cases',
+        () {
+      expect(AppUpdaterService.normalizeVersion('v2.0.4+205'), '2.0.4');
+      expect(AppUpdaterService.normalizeVersion('V2.1.0-rc1+99'), '2.1.0');
+      expect(AppUpdaterService.compareSemver('2.0.4', '2.0.4'), 0);
+      expect(AppUpdaterService.compareSemver('2.0.4', 'v2.1.0-beta'), lessThan(0));
+      expect(AppUpdaterService.compareSemver('2.1.0', '2.0.9'), greaterThan(0));
+      expect(AppUpdaterService.compareSemver('2.0.4', 'nightly'), isNull);
+
+      const assets = [
+        ReleaseAsset(
+          name: 'IkyBot-2.1.0-armeabi-v7a.apk',
+          downloadUrl: 'https://example.com/v7a.apk',
+        ),
+        ReleaseAsset(
+          name: 'IkyBot-2.1.0-arm64-v8a.apk',
+          downloadUrl: 'https://example.com/arm64.apk',
+        ),
+        ReleaseAsset(
+          name: 'SHA256SUMS.txt',
+          downloadUrl: 'https://example.com/SHA256SUMS.txt',
+        ),
+      ];
+      expect(
+        AppUpdaterService.selectApkAsset(assets, ['arm64-v8a', 'armeabi-v7a'])?.name,
+        'IkyBot-2.1.0-arm64-v8a.apk',
+      );
+      expect(
+        AppUpdaterService.selectApkAsset(assets, ['armeabi-v7a'])?.name,
+        'IkyBot-2.1.0-armeabi-v7a.apk',
+      );
+      expect(
+        AppUpdaterService.selectApkAsset([
+          const ReleaseAsset(
+            name: 'IkyBot-universal.apk',
+            downloadUrl: 'https://example.com/uni.apk',
+          ),
+        ], ['x86_64'])?.name,
+        'IkyBot-universal.apk',
+      );
+      expect(
+        AppUpdaterService.selectApkAsset(assets, ['x86_64']),
+        isNull,
+      );
+    });
+
+    test('Mocked GitHub API covers all 7 update states, headers, 6h cache & 24h auto-check, and Home banner dismissal',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+
+      String mode = 'upToDate';
+      int apiCalls = 0;
+      Map<String, String>? seenHeaders;
+      Uri? launchedUri;
+      DateTime fakeNow = DateTime(2026, 12, 8, 10, 0);
+
+      final client = MockClient((req) async {
+        if (req.url.toString() == AppUpdaterService.latestReleaseApiUrl) {
+          apiCalls++;
+          seenHeaders = req.headers;
+          if (mode == 'upToDate') {
+            return http.Response(
+              jsonEncode({'tag_name': 'v2.0.4', 'body': '', 'assets': []}),
+              200,
+            );
+          }
+          if (mode == 'update') {
+            return http.Response(
+              jsonEncode({
+                'tag_name': 'v2.1.0',
+                'body': '## Highlights\n- Faster replies\n- Security polish',
+                'html_url':
+                    'https://github.com/bk5859200-blip/Iky-Bot/releases/tag/v2.1.0',
+                'assets': [
+                  {
+                    'name': 'IkyBot-2.1.0-arm64-v8a.apk',
+                    'browser_download_url':
+                        'https://github.com/bk5859200-blip/Iky-Bot/releases/download/v2.1.0/IkyBot-2.1.0-arm64-v8a.apk',
+                  },
+                  {
+                    'name': 'SHA256SUMS.txt',
+                    'browser_download_url':
+                        'https://github.com/bk5859200-blip/Iky-Bot/releases/download/v2.1.0/SHA256SUMS.txt',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (mode == 'ahead') {
+            return http.Response(
+              jsonEncode({'tag_name': 'v2.0.3', 'body': '', 'assets': []}),
+              200,
+            );
+          }
+          if (mode == '404') return http.Response('Not Found', 404);
+          if (mode == '403') return http.Response('Rate limited', 403);
+          if (mode == '429') return http.Response('Too many requests', 429);
+          if (mode == 'unknown') {
+            return http.Response(jsonEncode({'tag_name': 'dev-snapshot'}), 200);
+          }
+          if (mode == 'offline') throw const SocketException('Offline');
+          if (mode == 'timeout') throw TimeoutException('Timeout');
+        }
+        if (req.url.toString().endsWith('SHA256SUMS.txt')) {
+          return http.Response('deadbeef1234  IkyBot-2.1.0-arm64-v8a.apk', 200);
+        }
+        return http.Response('', 404);
+      });
+
+      final u = AppUpdaterService(
+        versionOverride: '2.0.4',
+        httpClient: client,
+        supportedAbisOverride: const ['arm64-v8a'],
+        nowOverride: () => fakeNow,
+        launchUrlOverride: (uri) async {
+          launchedUri = uri;
+          return true;
+        },
+      );
+      await u.initialize();
+
+      // Test silent 24h startup check hits once, respects 24h throttle
+      mode = 'upToDate';
+      await u.silentAutoCheckOnStartup();
+      expect(apiCalls, 1);
+      expect(seenHeaders?['Accept'], 'application/vnd.github+json');
+      expect(seenHeaders?['User-Agent'], contains('IkyBot'));
+      expect(seenHeaders?.containsKey('Authorization'), isFalse);
+      expect(u.status, UpdateCheckStatus.upToDate);
+      expect(u.statusMessage, "You're on the latest version (v2.0.4).");
+
+      // Within 6h cache window, non-forced check returns cached without HTTP call
+      await u.checkForUpdates();
+      expect(apiCalls, 1);
+
+      // Ahead, 404, 403, 429, offline, timeout, unknown with forceRefresh: true
+      mode = 'ahead';
+      expect(await u.checkForUpdates(forceRefresh: true),
+          UpdateCheckStatus.aheadOfLatest);
+      expect(u.statusMessage,
+          "You're on a newer build than the latest release.");
+
+      mode = '404';
+      expect(await u.checkForUpdates(forceRefresh: true),
+          UpdateCheckStatus.noReleases);
+      expect(u.statusMessage, 'No releases found yet.');
+
+      mode = '403';
+      expect(await u.checkForUpdates(forceRefresh: true),
+          UpdateCheckStatus.rateLimited);
+      expect(u.statusMessage, 'Too many checks. Try again in a little while.');
+
+      mode = '429';
+      expect(await u.checkForUpdates(forceRefresh: true),
+          UpdateCheckStatus.rateLimited);
+
+      mode = 'offline';
+      expect(await u.checkForUpdates(forceRefresh: true),
+          UpdateCheckStatus.offline);
+      expect(u.statusMessage, "Couldn't reach GitHub. Check your connection.");
+
+      mode = 'timeout';
+      expect(await u.checkForUpdates(forceRefresh: true),
+          UpdateCheckStatus.offline);
+
+      mode = 'unknown';
+      expect(await u.checkForUpdates(forceRefresh: true),
+          UpdateCheckStatus.unknown);
+
+      // Update available -> Banner + Download + Checksum + Dismiss persistence
+      mode = 'update';
+      fakeNow = fakeNow.add(const Duration(hours: 7));
+      expect(await u.checkForUpdates(), UpdateCheckStatus.updateAvailable);
+      expect(u.statusMessage, 'Version 2.1.0 is available (you have 2.0.4)');
+      expect(u.hasAvailableUpdate, isTrue);
+      expect(u.showHomeBanner, isTrue);
+      expect(await u.downloadUpdate(), isTrue);
+      expect(launchedUri.toString(), contains('IkyBot-2.1.0-arm64-v8a.apk'));
+      expect(u.downloadHint, AppUpdaterService.downloadInstallHint);
+      expect(await u.fetchChecksumText(), contains('deadbeef1234'));
+
+      await u.dismissHomeBanner();
+      expect(u.showHomeBanner, isFalse);
+      expect(u.hasAvailableUpdate, isTrue);
+    });
+
+    testWidgets('HomeScreen banner & Settings tab dot render when update is available and dismiss cleans banner',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final client = MockClient((req) async {
+        return http.Response(
+          jsonEncode({
+            'tag_name': 'v2.9.0',
+            'body': 'New version!',
+            'html_url':
+                'https://github.com/bk5859200-blip/Iky-Bot/releases/tag/v2.9.0',
+            'assets': [
+              {
+                'name': 'IkyBot-2.9.0-arm64-v8a.apk',
+                'browser_download_url':
+                    'https://github.com/bk5859200-blip/Iky-Bot/releases/download/v2.9.0/IkyBot-2.9.0-arm64-v8a.apk',
+              },
+            ],
+          }),
+          200,
+        );
+      });
+
+      final h = _TestHarness(httpClient: client);
+      await h.updater.checkForUpdates(forceRefresh: true);
+      expect(h.updater.showHomeBanner, isTrue);
+
+      await tester.pumpWidget(h.wrap(const HomeScreen()));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('Update available - v2.9.0'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Dismiss'));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('Update available - v2.9.0'), findsNothing);
+      expect(h.updater.hasAvailableUpdate, isTrue);
     });
   });
 }

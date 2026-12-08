@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/task_provider.dart';
+import '../services/app_updater_service.dart';
 import '../services/briefing_service.dart';
 import '../services/voice_service.dart';
 import '../theme/app_colors.dart';
@@ -55,6 +56,7 @@ class HomeScreen extends StatelessWidget {
     final pal = IkyPalette.of(context);
     final taskProvider = context.watch<TaskProvider>();
     final voiceService = context.watch<VoiceService>();
+    final updater = context.watch<AppUpdaterService?>();
     final settings = context.watch<SettingsProvider>();
     final chatProvider = context.watch<ChatProvider>();
     final today = DateTime.now();
@@ -169,6 +171,48 @@ class HomeScreen extends StatelessWidget {
                     ),
                   ],
                 ),
+
+                if (updater != null && updater.showHomeBanner) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: pal.tealTint,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: AppColors.pastelTeal),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.system_update_rounded,
+                            size: 18, color: pal.textPrimary),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: InkWell(
+                            onTap: () => onNavigateTab?.call(3),
+                            child: Text(
+                              'Update available - v${updater.latestRelease!.version}',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: pal.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(),
+                          tooltip: 'Dismiss',
+                          icon: Icon(Icons.close_rounded,
+                              size: 18, color: pal.textSecondary),
+                          onPressed: updater.dismissHomeBanner,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
 
                 if (!settings.emailConnected) ...[
                   const SizedBox(height: 12),
