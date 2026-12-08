@@ -1,45 +1,58 @@
-# Environment & Secrets
+# Secrets & Environment Files
 .env
-backend/.env
 *.env
-!.env.example
-!backend/.env.example
+!*.env.example
 env.json
-frontend/env.json
+app/env.json
+!app/env.example.json
 
-# Google OAuth Credentials
+# OAuth & Service Credentials
 credentials.json
-backend/credentials.json
 token.json
-backend/token.json
-
-# Firebase & Signing Keys
 *firebase*.json
 *service-account*.json
 serviceAccountKey*.json
-frontend/android/app/google-services.json
-frontend/ios/Runner/GoogleService-Info.plist
+app/android/app/google-services.json
+app/ios/Runner/GoogleService-Info.plist
+
+# Android Signing & Local Machine Config
 keys/
 *.jks
 *.keystore
 key.properties
-frontend/android/key.properties
+app/android/key.properties
+!app/android/key.properties.example
+local.properties
+app/android/local.properties
 
-# Databases & Caches
+# Databases, Audio Cache & Logs
 *.db
 *.sqlite
 *.sqlite3
-backend/tts_cache/
-__pycache__/
-*.pyc
-.pytest_cache/
-backend/venv/
+*.log
+tts_cache/
 
-# Flutter Build & Tooling & APK Outputs
-frontend/build/
-frontend/android/build/
-frontend/.dart_tool/
-frontend/.flutter-plugins*
+# Flutter & Android Build Artifacts
+build/
+app/build/
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/coverage/
+app/android/build/
+app/android/.gradle/
+app/android/.kotlin/
+app/android/.cxx/
 *.apk
+*.aab
+*.symbols
+*.map.json
+
+# IDE & OS Junk
 .idea/
 .vscode/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+Thumbs.db
