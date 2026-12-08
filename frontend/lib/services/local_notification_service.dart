@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -27,6 +28,11 @@ class LocalNotificationService extends ChangeNotifier {
   bool _microphoneGranted = false;
   bool _calendarGranted = false;
   void Function(String? payload)? onNotificationTap;
+  void Function()? onTaskDoneFromNotification;
+  bool _pendingOpenChat = false;
+
+  bool get pendingOpenChat => _pendingOpenChat;
+  void clearPendingOpenChat() => _pendingOpenChat = false;
 
   bool get initialized => _initialized;
   int get scheduledCount => _scheduledCount;
@@ -65,9 +71,28 @@ class LocalNotificationService extends ChangeNotifier {
       await _plugin!.initialize(
         initSettings,
         onDidReceiveNotificationResponse: (NotificationResponse response) {
+          if (response.actionId == 'done' || response.actionId == 'snooze_10') {
+            ikyHandleNotificationAction(
+              response,
+              onDoneUiRefresh: () async => onTaskDoneFromNotification?.call(),
+            );
+            return;
+          }
           onNotificationTap?.call(response.payload);
         },
+        onDidReceiveBackgroundNotificationResponse:
+            ikyBackgroundNotificationActionHandler,
       );
+
+      final launchDetails = await _plugin!.getNotificationAppLaunchDetails();
+      if (launchDetails != null &&
+          launchDetails.didNotificationLaunchApp &&
+          launchDetails.notificationResponse != null) {
+        final r = launchDetails.notificationResponse!;
+        if (r.actionId == null || r.actionId!.isEmpty) {
+          _pendingOpenChat = true;
+        }
+      }
 
       final androidImpl = _plugin!.resolvePlatformSpecificImplementation<
           AndroidFlutterLocalNotificationsPlugin>();
@@ -152,8 +177,8 @@ class LocalNotificationService extends ChangeNotifier {
     }
   }
 
-  NotificationDetails _defaultDetails() {
-    return const NotificationDetails(
+  NotificationDetails _defaultDetails({bool includeActions = false}) {
+    return NotificationDetails(
       android: AndroidNotificationDetails(
         channelId,
         channelName,
@@ -161,6 +186,7 @@ class LocalNotificationService extends ChangeNotifier {
         importance: Importance.max,
         priority: Priority.high,
         ticker: 'Iky reminder',
+        actions: includeActions ? reminderNotificationActions() : null,
       ),
     );
   }
@@ -209,6 +235,7 @@ class LocalNotificationService extends ChangeNotifier {
     VoiceService? voiceService,
     String? spokenText,
     String? spokenName,
+    String? userName,
     String? taskId,
   }) async {
     if (!_initialized || _plugin == null) return false;
@@ -226,9 +253,9 @@ class LocalNotificationService extends ChangeNotifier {
     await AlarmAudioService.scheduleAlarm(
       alarmId: alarmId,
       fireAt: fireAt,
-      title: title,
-      body: body,
-      payload: payload ?? 'reminder:$alarmId',
+      taskTitle: title,
+      note: body,
+      userName: (userName ?? spokenName ?? '').trim(),
       notifId: notifId,
       audioPath: audioPath,
       mode: 'one_off',
@@ -272,6 +299,7 @@ class LocalNotificationService extends ChangeNotifier {
     List<ScheduledTask> tasks, {
     VoiceService? voiceService,
     String? spokenName,
+    String? userName,
   }) async {
     if (!_initialized || _plugin == null) return;
     try {
@@ -283,6 +311,7 @@ class LocalNotificationService extends ChangeNotifier {
       }
       final keepAlarmIds = <int>{};
       int count = 0;
+      final cleanUser = (userName ?? spokenName ?? '').trim();
 
       for (final task in tasks) {
         if (!task.isActive || task.isCompleted || task.triggerType != 'time') {
@@ -293,15 +322,13 @@ class LocalNotificationService extends ChangeNotifier {
         final minute = parts.length > 1 ? (int.tryParse(parts[1]) ?? 30) : 30;
         final baseId = task.id.hashCode.abs() % 50000;
         keepAlarmIds.add(baseId);
-        final payload = '${task.taskType}:${task.id}';
-        final formattedTime = TimeFormatter.formatHhMm(task.timeOfDay);
-        final title = formattedTime.isNotEmpty
-            ? 'Iky: ${task.title} ($formattedTime)'
-            : 'Iky: ${task.title}';
-        final rawBody = task.description.isNotEmpty
-            ? task.description
-            : 'Scheduled reminder';
-        final body = TimeFormatter.formatEmbeddedTimes(rawBody);
+        final noteText = TimeFormatter.formatEmbeddedTimes(task.description);
+        final body = buildReminderNotificationBody(
+          taskTitle: task.title,
+          note: noteText,
+          userName: cleanUser,
+        );
+        const title = 'Reminder';
 
         String? cachedAudio;
         if (voiceService != null) {
@@ -309,6 +336,16 @@ class LocalNotificationService extends ChangeNotifier {
             buildReminderSpeech(title: task.title, spokenName: spokenName),
           );
         }
+        final payload = jsonEncode({
+          'open_chat': true,
+          'task_id': task.id,
+          'task_title': task.title,
+          'note': noteText,
+          'user_name': cleanUser,
+          'audio_path': cachedAudio ?? '',
+          'alarm_id': baseId,
+          'notif_id': 100000 + baseId,
+        });
 
         final cron = (task.cronExpression ?? '').trim().toLowerCase();
         final dow = (task.dayOfWeek ?? '').trim().toLowerCase();
@@ -348,9 +385,9 @@ class LocalNotificationService extends ChangeNotifier {
             await AlarmAudioService.scheduleAlarm(
               alarmId: baseId,
               fireAt: earliestFire,
-              title: title,
-              body: body,
-              payload: payload,
+              taskTitle: task.title,
+              note: noteText,
+              userName: cleanUser,
               notifId: 100000 + baseId,
               audioPath: cachedAudio,
               mode: 'weekdays',
@@ -371,9 +408,9 @@ class LocalNotificationService extends ChangeNotifier {
               nextTz.hour,
               nextTz.minute,
             ),
-            title: title,
-            body: body,
-            payload: payload,
+            taskTitle: task.title,
+            note: noteText,
+            userName: cleanUser,
             notifId: 100000 + baseId,
             audioPath: cachedAudio,
             mode: 'weekly',
@@ -393,7 +430,6 @@ class LocalNotificationService extends ChangeNotifier {
           }
           count++;
         } else if (task.scheduleType == 'one_off') {
-          // One-off 1-min tests use scheduleSpokenOneShot explicitly; keep sync clean
           final nextTz = _nextDailyTime(hour, minute);
           await AlarmAudioService.scheduleAlarm(
             alarmId: baseId,
@@ -404,9 +440,9 @@ class LocalNotificationService extends ChangeNotifier {
               nextTz.hour,
               nextTz.minute,
             ),
-            title: title,
-            body: body,
-            payload: payload,
+            taskTitle: task.title,
+            note: noteText,
+            userName: cleanUser,
             notifId: 100000 + baseId,
             audioPath: cachedAudio,
             mode: 'one_off',
@@ -424,9 +460,9 @@ class LocalNotificationService extends ChangeNotifier {
               nextTz.hour,
               nextTz.minute,
             ),
-            title: title,
-            body: body,
-            payload: payload,
+            taskTitle: task.title,
+            note: noteText,
+            userName: cleanUser,
             notifId: 100000 + baseId,
             audioPath: cachedAudio,
             mode: 'daily',
@@ -470,7 +506,7 @@ class LocalNotificationService extends ChangeNotifier {
         title,
         body,
         scheduledDate,
-        _defaultDetails(),
+        _defaultDetails(includeActions: true),
         androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
         uiLocalNotificationDateInterpretation:
             UILocalNotificationDateInterpretation.absoluteTime,
@@ -485,7 +521,7 @@ class LocalNotificationService extends ChangeNotifier {
           title,
           body,
           scheduledDate,
-          _defaultDetails(),
+          _defaultDetails(includeActions: true),
           androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
           uiLocalNotificationDateInterpretation:
               UILocalNotificationDateInterpretation.absoluteTime,

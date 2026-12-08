@@ -138,6 +138,31 @@ class ChatProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Reloads the active conversation from SQLite (e.g. to show background reminder logs).
+  Future<void> reloadActiveConversation() async {
+    try {
+      String? savedId = _conversationId;
+      if (!_skipPlatformInit) {
+        final prefs = await SharedPreferences.getInstance();
+        savedId = prefs.getString(_prefConvKey) ?? savedId;
+      }
+      _conversations = await _db.listConversations();
+      if ((savedId == null || savedId.isEmpty) && _conversations.isNotEmpty) {
+        savedId = _conversations.first.id;
+      }
+      if (savedId != null && savedId.isNotEmpty) {
+        _conversationId = savedId;
+        final history = await _db.getConversationMessages(savedId);
+        if (history.isNotEmpty) {
+          _messages
+            ..clear()
+            ..addAll(history);
+        }
+      }
+      notifyListeners();
+    } catch (_) {}
+  }
+
   Future<void> selectConversation(String convId) async {
     _conversationId = convId;
     _isLoading = true;

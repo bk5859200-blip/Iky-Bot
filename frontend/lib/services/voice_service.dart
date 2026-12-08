@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -23,29 +24,19 @@ class VoiceProfile {
     required this.name,
     required this.description,
   });
-
-  bool get isCustom => id == VoiceService.customVoiceId;
 }
 
-/// ElevenLabs-only voice engine: tries custom voice (`56AoDkrOh6qfVPDXZ7Pt`) first,
-/// locks it cleanly (`Needs a paid ElevenLabs plan`) if ElevenLabs returns 402/403
-/// while selecting Alice, silently re-checks at startup, and caches MP3s by hash.
+/// ElevenLabs neural voice engine with premade voices (Alice, Lily, Sarah),
+/// local MP3 sentence caching, profile-change cache invalidation, and volume check.
 class VoiceService extends ChangeNotifier {
   static const String modelId = 'eleven_turbo_v2_5';
   static const String outputFormat = 'mp3_44100_128';
   static const int maxSpeechChars = 420;
+  static const MethodChannel _systemChannel = MethodChannel('iky/system');
 
-  static const String customVoiceId = SecretStoreService.customElevenLabsVoiceId;
   static const String aliceVoiceId = SecretStoreService.aliceElevenLabsVoiceId;
-  static const String customVoicePaidPlanNotice =
-      'Your custom voice needs a paid ElevenLabs plan to work in the app - using Alice for now';
 
   static const List<VoiceProfile> curatedVoices = [
-    VoiceProfile(
-      id: customVoiceId,
-      name: 'My voice',
-      description: 'Your personal ElevenLabs voice',
-    ),
     VoiceProfile(
       id: aliceVoiceId,
       name: 'Alice',
@@ -73,13 +64,12 @@ class VoiceService extends ChangeNotifier {
   bool _isListening = false;
   bool _readUpdatesAloud = true;
   String _lastWords = '';
-  String _selectedVoiceId = customVoiceId;
-  bool _customVoiceLocked = false;
+  String _selectedVoiceId = aliceVoiceId;
   int? _lastHttpStatus;
   int? _lastAudioTimeMs;
   String? _unavailableMessage;
-  bool _shownPaidNotice = false;
   String? lastSynthesizedText;
+  DateTime? _lastVolumeHintAt;
 
   // Sentence playback pipeline
   int _sessionCounter = 0;
@@ -88,13 +78,13 @@ class VoiceService extends ChangeNotifier {
   bool _processingQueue = false;
   Completer<void>? _currentPlayCompleter;
   void Function(String message)? onVoiceUnavailable;
+  void Function(String message)? onVolumeHint;
 
   bool get isSpeaking => _isSpeaking;
   bool get isListening => _isListening;
   bool get readUpdatesAloud => _readUpdatesAloud;
   String get lastWords => _lastWords;
   String get selectedVoiceId => _selectedVoiceId;
-  bool get customVoiceLocked => _customVoiceLocked;
   VoiceProfile get selectedVoiceProfile => curatedVoices.firstWhere(
         (v) => v.id == _selectedVoiceId,
         orElse: () => curatedVoices.first,
@@ -111,7 +101,7 @@ class VoiceService extends ChangeNotifier {
         _httpClient = httpClient,
         _audioPlayer = skipPlatformInit ? null : AudioPlayer(),
         _speech = skipPlatformInit ? null : stt.SpeechToText() {
-    _selectedVoiceId = _secrets.defaultVoiceId;
+    _selectedVoiceId = aliceVoiceId;
     if (!skipPlatformInit) {
       _initAudioPlayer();
       _loadPrefs();
@@ -122,103 +112,50 @@ class VoiceService extends ChangeNotifier {
     try {
       final prefs = await SharedPreferences.getInstance();
       _readUpdatesAloud = prefs.getBool('iky_read_updates_aloud') ?? true;
-      _customVoiceLocked = prefs.getBool('iky_custom_voice_locked') ?? false;
-      _shownPaidNotice = prefs.getBool('iky_custom_voice_notice_shown') ?? false;
+      await prefs.remove('iky_custom_voice_locked');
+      await prefs.remove('iky_custom_voice_notice_shown');
       final savedId = prefs.getString('iky_selected_voice_id');
       if (savedId != null && curatedVoices.any((v) => v.id == savedId)) {
-        _selectedVoiceId =
-            (savedId == customVoiceId && _customVoiceLocked)
-                ? aliceVoiceId
-                : savedId;
+        _selectedVoiceId = savedId;
       } else {
-        _selectedVoiceId =
-            _customVoiceLocked ? aliceVoiceId : _secrets.defaultVoiceId;
+        // Migrate any old/unsupported voice selection cleanly to Alice
+        _selectedVoiceId = aliceVoiceId;
+        await prefs.setString('iky_selected_voice_id', aliceVoiceId);
       }
       notifyListeners();
     } catch (_) {}
-    // Silently verify custom voice availability in background at app start
-    unawaited(probeCustomVoiceSilently());
   }
 
-  /// Silently probes custom voice once on app start so it unlocks automatically
-  /// if upgraded to a paid plan, or locks cleanly without repeating notices.
-  Future<void> probeCustomVoiceSilently() async {
-    final key = _secrets.effectiveElevenKey;
-    if (key.isEmpty) return;
-
-    final client = _httpClient ?? http.Client();
+  /// Checks Android media volume/ringer and notifies callers when muted or very low.
+  Future<bool> checkMediaVolumeMutedOrLow({bool notifyUser = true}) async {
+    if (_skipPlatformInit || kIsWeb || !Platform.isAndroid) return false;
     try {
-      final uri = Uri.parse(
-        'https://api.elevenlabs.io/v1/text-to-speech/$customVoiceId?output_format=$outputFormat',
-      );
-      final resp = await client
-          .post(
-            uri,
-            headers: {
-              'xi-api-key': key,
-              'Accept': 'audio/mpeg',
-              'Content-Type': 'application/json',
-            },
-            body: jsonEncode({
-              'text': 'Hi.',
-              'model_id': modelId,
-            }),
-          )
-          .timeout(const Duration(seconds: 8));
-
-      if (resp.statusCode == 200) {
-        if (_customVoiceLocked) {
-          _customVoiceLocked = false;
-          _shownPaidNotice = false;
-          _selectedVoiceId = customVoiceId;
-          DiagnosticLogService.instance.log(
-            'Voice',
-            'Custom voice unlocked (HTTP 200).',
-          );
-          await _persistLockAndVoice();
-          notifyListeners();
+      final res =
+          await _systemChannel.invokeMapMethod<String, dynamic>('getAudioState');
+      if (res == null) return false;
+      final mediaVol = (res['mediaVolume'] as num?)?.toInt() ?? 1;
+      final mediaMax = (res['mediaMax'] as num?)?.toInt() ?? 15;
+      final ringer = (res['ringerMode'] as num?)?.toInt() ?? 2;
+      final pct = mediaMax > 0 ? (mediaVol * 100 / mediaMax) : 100;
+      final isMuted = mediaVol == 0 || pct <= 15 || ringer == 0;
+      if (isMuted) {
+        DiagnosticLogService.instance.log(
+          'Voice',
+          'Phone volume muted or low (media=$mediaVol/$mediaMax, ringer=$ringer).',
+        );
+        if (notifyUser) {
+          final now = DateTime.now();
+          if (_lastVolumeHintAt == null ||
+              now.difference(_lastVolumeHintAt!) > const Duration(seconds: 20)) {
+            _lastVolumeHintAt = now;
+            onVolumeHint?.call('Your phone volume is muted');
+          }
         }
-      } else if (resp.statusCode == 402 ||
-          resp.statusCode == 403 ||
-          resp.statusCode == 404) {
-        await _lockCustomVoice(httpCode: resp.statusCode, showNotice: false);
       }
+      return isMuted;
     } catch (_) {
-      // Transient network error on probe shouldn't permanently lock/unlock
-    } finally {
-      if (_httpClient == null) client.close();
+      return false;
     }
-  }
-
-  Future<void> _lockCustomVoice({
-    required int httpCode,
-    required bool showNotice,
-  }) async {
-    _customVoiceLocked = true;
-    if (_selectedVoiceId == customVoiceId) {
-      _selectedVoiceId = aliceVoiceId;
-    }
-    _unavailableMessage = customVoicePaidPlanNotice;
-    DiagnosticLogService.instance.log(
-      'Voice',
-      'Custom voice locked (HTTP $httpCode) -> switched to Alice.',
-    );
-    if (showNotice && !_shownPaidNotice) {
-      _shownPaidNotice = true;
-      onVoiceUnavailable?.call(customVoicePaidPlanNotice);
-    }
-    await _persistLockAndVoice();
-    notifyListeners();
-  }
-
-  Future<void> _persistLockAndVoice() async {
-    if (_skipPlatformInit) return;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool('iky_custom_voice_locked', _customVoiceLocked);
-      await prefs.setBool('iky_custom_voice_notice_shown', _shownPaidNotice);
-      await prefs.setString('iky_selected_voice_id', _selectedVoiceId);
-    } catch (_) {}
   }
 
   void _initAudioPlayer() {
@@ -340,7 +277,7 @@ class VoiceService extends ChangeNotifier {
       }
       DiagnosticLogService.instance.log(
         'Voice',
-        'Invalidated cached TTS audio after profile update.',
+        'Invalidated cached audio after profile update.',
       );
     } catch (_) {}
   }
@@ -362,49 +299,28 @@ class VoiceService extends ChangeNotifier {
   Future<String?> precacheAudio(String text) async {
     final cleaned = prepareForSpeech(text, maxChars: 240);
     if (cleaned.isEmpty || _secrets.effectiveElevenKey.isEmpty) return null;
-    final voiceToUse = (_selectedVoiceId == customVoiceId && _customVoiceLocked)
-        ? aliceVoiceId
-        : _selectedVoiceId;
-    final res = await _synthesizeWithNotice(cleaned, voiceToUse, allowNotice: false);
+    final res = await _synthesize(cleaned, _selectedVoiceId);
     return res.file?.path;
   }
 
-  Future<({File? file, int statusCode, bool fellBackToAlice})>
-      _synthesizeWithNotice(
+  Future<({File? file, int statusCode})> _synthesize(
     String sentence,
-    String preferredVoiceId, {
-    bool allowNotice = false,
-  }) async {
+    String preferredVoiceId,
+  ) async {
     lastSynthesizedText = sentence;
     DiagnosticLogService.instance.log(
       'Voice',
       'Synthesizing speech text="$sentence"',
     );
-    final effectiveId = (preferredVoiceId == customVoiceId && _customVoiceLocked)
-        ? aliceVoiceId
-        : preferredVoiceId;
-    final first = await _fetchSentenceAudioRaw(sentence, effectiveId);
-    if (first.file != null || (first.statusCode == 200)) {
-      return (
-        file: first.file,
-        statusCode: first.statusCode,
-        fellBackToAlice: effectiveId == aliceVoiceId && preferredVoiceId == customVoiceId,
-      );
+    final res = await _fetchSentenceAudioRaw(sentence, preferredVoiceId);
+    if (res.file != null || res.statusCode == 200) {
+      return res;
     }
-
-    final code = first.statusCode;
-    final isPlanOrNotFound = code == 402 || code == 403 || code == 404;
-    if (effectiveId == customVoiceId && isPlanOrNotFound) {
-      await _lockCustomVoice(httpCode: code, showNotice: allowNotice);
+    if (preferredVoiceId != aliceVoiceId) {
       final fallback = await _fetchSentenceAudioRaw(sentence, aliceVoiceId);
-      return (
-        file: fallback.file,
-        statusCode: fallback.statusCode,
-        fellBackToAlice: fallback.statusCode == 200,
-      );
+      return fallback;
     }
-
-    return (file: null, statusCode: code, fellBackToAlice: false);
+    return res;
   }
 
   Future<({File? file, int statusCode})> _fetchSentenceAudioRaw(
@@ -418,87 +334,91 @@ class VoiceService extends ChangeNotifier {
     }
 
     if (!kIsWeb && !_skipPlatformInit) {
-      final cached = await cacheFileFor(voiceId, sentence);
-      if (await cached.exists() && await cached.length() > 100) {
-        _lastHttpStatus = 200;
-        return (file: cached, statusCode: 200);
-      }
+      try {
+        final cached = await cacheFileFor(voiceId, sentence);
+        if (await cached.exists() && await cached.length() > 100) {
+          _lastHttpStatus = 200;
+          return (file: cached, statusCode: 200);
+        }
+      } catch (_) {}
     }
 
     final cacheKey = '$voiceId::$sentence';
     if (_inFlightFetches.containsKey(cacheKey)) {
       final f = await _inFlightFetches[cacheKey];
-      return (file: f, statusCode: f != null ? 200 : (_lastHttpStatus ?? 0));
+      return (file: f, statusCode: _lastHttpStatus ?? (f != null ? 200 : 0));
     }
 
-    int capturedCode = 0;
-    final future = () async {
+    final completer = Completer<File?>();
+    _inFlightFetches[cacheKey] = completer.future;
+
+    int statusCode = 0;
+    final client = _httpClient ?? http.Client();
+    try {
       final uri = Uri.parse(
         'https://api.elevenlabs.io/v1/text-to-speech/$voiceId?output_format=$outputFormat',
       );
-      final client = _httpClient ?? http.Client();
-      try {
-        final resp = await client
-            .post(
-              uri,
-              headers: {
-                'xi-api-key': key,
-                'Accept': 'audio/mpeg',
-                'Content-Type': 'application/json',
+      final resp = await client
+          .post(
+            uri,
+            headers: {
+              'xi-api-key': key,
+              'Accept': 'audio/mpeg',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              'text': sentence,
+              'model_id': modelId,
+              'voice_settings': {
+                'stability': 0.45,
+                'similarity_boost': 0.80,
+                'style': 0.12,
+                'use_speaker_boost': true,
               },
-              body: jsonEncode({
-                'text': sentence,
-                'model_id': modelId,
-                'voice_settings': {
-                  'stability': 0.45,
-                  'similarity_boost': 0.80,
-                  'style': 0.15,
-                  'use_speaker_boost': true,
-                },
-              }),
-            )
-            .timeout(const Duration(seconds: 12));
+            }),
+          )
+          .timeout(const Duration(seconds: 14));
 
-        capturedCode = resp.statusCode;
-        _lastHttpStatus = resp.statusCode;
-        if (resp.statusCode == 200 && resp.bodyBytes.isNotEmpty) {
-          if (!kIsWeb && !_skipPlatformInit) {
-            final file = await cacheFileFor(voiceId, sentence);
-            await file.writeAsBytes(resp.bodyBytes, flush: true);
-            return file;
-          }
-          return null;
+      statusCode = resp.statusCode;
+      _lastHttpStatus = statusCode;
+      if (statusCode == 200 && resp.bodyBytes.isNotEmpty) {
+        _unavailableMessage = null;
+        File? outFile;
+        if (!kIsWeb && !_skipPlatformInit) {
+          outFile = await cacheFileFor(voiceId, sentence);
+          await outFile.writeAsBytes(resp.bodyBytes, flush: true);
         }
-        DiagnosticLogService.instance.log(
-          'Voice',
-          'ElevenLabs HTTP ${resp.statusCode} for voice=${voiceId == customVoiceId ? "custom" : "premade"}',
-        );
-        return null;
-      } catch (e) {
-        capturedCode = 0;
-        _lastHttpStatus = 0;
-        DiagnosticLogService.instance.log('Voice', 'TTS error: ${e.runtimeType}');
-        return null;
-      } finally {
-        if (_httpClient == null) client.close();
-        _inFlightFetches.remove(cacheKey);
+        completer.complete(outFile);
+        return (file: outFile, statusCode: 200);
       }
-    }();
-
-    _inFlightFetches[cacheKey] = future;
-    final resFile = await future;
-    return (
-      file: resFile,
-      statusCode: capturedCode != 0 ? capturedCode : (_lastHttpStatus ?? 0),
-    );
+      DiagnosticLogService.instance.log(
+        'Voice',
+        'Voice service returned HTTP $statusCode.',
+      );
+      completer.complete(null);
+      return (file: null, statusCode: statusCode);
+    } catch (e) {
+      _lastHttpStatus = -1;
+      DiagnosticLogService.instance.log(
+        'Voice',
+        'Voice synthesis error: ${e.runtimeType}',
+      );
+      completer.complete(null);
+      return (file: null, statusCode: -1);
+    } finally {
+      _inFlightFetches.remove(cacheKey);
+      if (_httpClient == null) client.close();
+    }
   }
 
+  /// Pre-caches & speaks text sentence-by-sentence via ElevenLabs.
   Future<void> speak(String text, {bool isPreview = false}) async {
+    if (!_readUpdatesAloud && !isPreview) return;
     final cleaned = prepareForSpeech(text);
     if (cleaned.isEmpty) return;
 
-    await stopSpeaking();
-    _unavailableMessage = null;
+    unawaited(checkMediaVolumeMutedOrLow(notifyUser: true));
+
     final sentences = splitSentences(cleaned);
     if (sentences.isEmpty) return;
 
@@ -537,25 +457,16 @@ class VoiceService extends ChangeNotifier {
     try {
       while (_sentenceQueue.isNotEmpty && sessionId == _sessionCounter) {
         final current = _sentenceQueue.removeAt(0);
-        final res = await _synthesizeWithNotice(
-          current,
-          _selectedVoiceId,
-          allowNotice: true,
-        );
+        final res = await _synthesize(current, _selectedVoiceId);
         if (sessionId != _sessionCounter) break;
 
         final file = res.file;
-        final activeVoiceForLookahead =
-            (_customVoiceLocked || res.fellBackToAlice) ? aliceVoiceId : _selectedVoiceId;
-        if (_sentenceQueue.isNotEmpty && file != null) {
-          unawaited(_fetchSentenceAudioRaw(
-              _sentenceQueue.first, activeVoiceForLookahead));
+        if (_sentenceQueue.isNotEmpty && res.statusCode == 200) {
+          unawaited(_fetchSentenceAudioRaw(_sentenceQueue.first, _selectedVoiceId));
         }
 
-        if (file == null) {
-          if (res.statusCode != 200 &&
-              !notifiedFailure &&
-              _unavailableMessage == null) {
+        if (res.statusCode != 200) {
+          if (!notifiedFailure) {
             notifiedFailure = true;
             _unavailableMessage = 'Voice unavailable right now';
             onVoiceUnavailable?.call('Voice unavailable right now');
@@ -568,7 +479,7 @@ class VoiceService extends ChangeNotifier {
           _lastAudioTimeMs = sw.elapsedMilliseconds;
         }
 
-        if (!_skipPlatformInit && _audioPlayer != null) {
+        if (!_skipPlatformInit && _audioPlayer != null && file != null) {
           _currentPlayCompleter = Completer<void>();
           await _audioPlayer!.play(DeviceFileSource(file.path));
           await _currentPlayCompleter?.future.timeout(
@@ -605,54 +516,61 @@ class VoiceService extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> toggleReadUpdatesAloud(bool value) async {
+    _readUpdatesAloud = value;
+    notifyListeners();
+    if (!value) await stopSpeaking();
+    if (_skipPlatformInit) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('iky_read_updates_aloud', value);
+    } catch (_) {}
+  }
+
+  Future<void> selectVoice(String voiceId) async {
+    if (!curatedVoices.any((v) => v.id == voiceId)) return;
+    _selectedVoiceId = voiceId;
+    _unavailableMessage = null;
+    notifyListeners();
+    if (_skipPlatformInit) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('iky_selected_voice_id', voiceId);
+    } catch (_) {}
+  }
+
   Future<void> startListening({
-    required Function(String recognizedText) onResult,
-    VoidCallback? onDone,
+    required Function(String text) onFinalResult,
+    Function(String partial)? onPartialResult,
   }) async {
-    if (_skipPlatformInit || _speech == null) {
-      _isListening = false;
-      notifyListeners();
-      onDone?.call();
-      return;
-    }
-
-    if (_isSpeaking) {
-      await stopSpeaking();
-    }
-
+    await stopSpeaking();
+    if (_speech == null) return;
     final available = await _speech!.initialize(
       onStatus: (status) {
         if (status == 'done' || status == 'notListening') {
           _isListening = false;
           notifyListeners();
-          onDone?.call();
         }
       },
       onError: (_) {
         _isListening = false;
         notifyListeners();
-        onDone?.call();
       },
     );
+    if (!available) return;
 
-    if (!available) {
-      _isListening = false;
-      notifyListeners();
-      return;
-    }
-
-    _lastWords = '';
     _isListening = true;
+    _lastWords = '';
     notifyListeners();
 
     await _speech!.listen(
       onResult: (result) {
         _lastWords = result.recognizedWords;
-        notifyListeners();
+        onPartialResult?.call(_lastWords);
         if (result.finalResult && _lastWords.trim().isNotEmpty) {
           _isListening = false;
           notifyListeners();
-          onResult(_lastWords.trim());
+          onFinalResult(_lastWords.trim());
         }
       },
       listenFor: const Duration(seconds: 25),
@@ -663,61 +581,45 @@ class VoiceService extends ChangeNotifier {
   Future<void> stopListening() async {
     try {
       await _speech?.stop();
-      _isListening = false;
-      notifyListeners();
     } catch (_) {}
-  }
-
-  Future<void> toggleReadUpdatesAloud(bool value) async {
-    _readUpdatesAloud = value;
-    if (!value && _isSpeaking) {
-      await stopSpeaking();
-    }
+    _isListening = false;
     notifyListeners();
-    if (_skipPlatformInit) return;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool('iky_read_updates_aloud', value);
-    } catch (_) {}
   }
 
-  Future<void> selectVoice(String voiceId) async {
-    if (voiceId == customVoiceId && _customVoiceLocked) return;
-    if (!curatedVoices.any((v) => v.id == voiceId)) return;
-    _selectedVoiceId = voiceId;
-    _unavailableMessage = null;
-    notifyListeners();
-    await _persistLockAndVoice();
-  }
-
-  static Future<bool> playCachedFileInBackground(String path) async {
-    final f = File(path);
-    if (!await f.exists() || await f.length() < 100) return false;
+  /// Background-isolate safe playback for cached reminder MP3s.
+  static Future<void> playCachedFileInBackground(String filePath) async {
+    if (filePath.isEmpty || kIsWeb) return;
+    final file = File(filePath);
+    if (!await file.exists()) return;
     final player = AudioPlayer();
-    final completer = Completer<void>();
     try {
       await player.setAudioContext(AudioContext(
         android: const AudioContextAndroid(
-          isSpeakerphoneOn: false,
+          isSpeakerphoneOn: true,
           stayAwake: true,
           contentType: AndroidContentType.speech,
           usageType: AndroidUsageType.alarm,
-          audioFocus: AndroidAudioFocus.none,
+          audioFocus: AndroidAudioFocus.gainTransient,
         ),
       ));
-      player.onPlayerComplete.listen((_) {
-        if (!completer.isCompleted) completer.complete();
+      final done = Completer<void>();
+      final sub = player.onPlayerComplete.listen((_) {
+        if (!done.isCompleted) done.complete();
       });
-      await player.play(DeviceFileSource(f.path));
-      await completer.future.timeout(
-        const Duration(seconds: 25),
-        onTimeout: () {},
-      );
-      return true;
+      await player.play(DeviceFileSource(filePath));
+      await done.future.timeout(const Duration(seconds: 25), onTimeout: () {});
+      await sub.cancel();
     } catch (_) {
-      return false;
     } finally {
-      await player.dispose();
+      try {
+        await player.dispose();
+      } catch (_) {}
     }
+  }
+
+  @override
+  void dispose() {
+    _audioPlayer?.dispose();
+    super.dispose();
   }
 }

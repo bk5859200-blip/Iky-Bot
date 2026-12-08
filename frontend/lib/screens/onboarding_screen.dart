@@ -207,8 +207,18 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     final continueDisabled = isNameStep && nameError != null;
     final showSkip = _pageIndex != 1 && _pageIndex < _totalPages - 1;
 
-    return Scaffold(
-      backgroundColor: pal.bg,
+    return PopScope(
+      canPop: _pageIndex == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _pageIndex > 0) {
+          _pageController.previousPage(
+            duration: const Duration(milliseconds: 240),
+            curve: Curves.easeOutCubic,
+          );
+        }
+      },
+      child: Scaffold(
+        backgroundColor: pal.bg,
       body: SafeArea(
         child: Column(
           children: [
@@ -355,7 +365,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                             maxLength: 36,
                             onChanged: (_) => setState(() {}),
                             decoration: InputDecoration(
-                              labelText: 'How should I pronounce it? (optional)',
+                              labelText: 'Pronunciation (optional)',
                               hintText: 'e.g. Sah-koo-tah',
                               prefixIcon: const Icon(Icons.record_voice_over_outlined),
                               suffixIcon: TextButton.icon(
@@ -538,13 +548,39 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                                     : pal.coralTint,
                                 borderRadius: BorderRadius.circular(14),
                               ),
-                              child: Text(
-                                _emailStatusMsg!,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                  color: pal.textPrimary,
-                                ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    _emailStatusMsg!,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: pal.textPrimary,
+                                    ),
+                                  ),
+                                  if (!_emailVerifiedOk && !_signingInGoogle) ...[
+                                    const SizedBox(height: 8),
+                                    Row(
+                                      children: [
+                                        TextButton.icon(
+                                          onPressed: _connectGoogle,
+                                          icon: const Icon(Icons.refresh_rounded,
+                                              size: 16),
+                                          label: const Text('Retry'),
+                                        ),
+                                        if (!_showAppPasswordForm)
+                                          TextButton(
+                                            onPressed: () => setState(() {
+                                              _showAppPasswordForm = true;
+                                            }),
+                                            child: const Text(
+                                                'Use app password instead'),
+                                          ),
+                                      ],
+                                    ),
+                                  ],
+                                ],
                               ),
                             ),
                           ],
@@ -786,16 +822,11 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                         ),
                         const SizedBox(height: 18),
                         ...VoiceService.curatedVoices.map((v) {
-                          final locked =
-                              v.isCustom && voiceService.customVoiceLocked;
-                          final selected =
-                              voiceService.selectedVoiceId == v.id && !locked;
+                          final selected = voiceService.selectedVoiceId == v.id;
                           return Container(
                             margin: const EdgeInsets.only(bottom: 10),
                             decoration: BoxDecoration(
-                              color: locked
-                                  ? pal.cardSubtle
-                                  : (selected ? pal.tealTint : pal.card),
+                              color: selected ? pal.tealTint : pal.card,
                               borderRadius: BorderRadius.circular(18),
                               border: Border.all(
                                 color: selected
@@ -805,59 +836,46 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                               ),
                             ),
                             child: Pressable(
-                              onTap: locked
-                                  ? null
-                                  : () => voiceService.selectVoice(v.id),
+                              onTap: () => voiceService.selectVoice(v.id),
                               borderRadius: BorderRadius.circular(18),
-                              child: Opacity(
-                                opacity: locked ? 0.62 : 1.0,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 16, vertical: 14),
-                                  child: Row(
-                                    children: [
-                                      Icon(
-                                        locked
-                                            ? Icons.lock_outline_rounded
-                                            : (selected
-                                                ? Icons.radio_button_checked_rounded
-                                                : Icons.radio_button_off_rounded),
-                                        color: locked
-                                            ? pal.textTertiary
-                                            : (selected
-                                                ? AppColors.statusActive
-                                                : pal.textTertiary),
-                                      ),
-                                      const SizedBox(width: 12),
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              v.name,
-                                              style: TextStyle(
-                                                fontSize: 15.5,
-                                                fontWeight: FontWeight.w700,
-                                                color: pal.textPrimary,
-                                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 16, vertical: 14),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      selected
+                                          ? Icons.radio_button_checked_rounded
+                                          : Icons.radio_button_off_rounded,
+                                      color: selected
+                                          ? AppColors.statusActive
+                                          : pal.textTertiary,
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            v.name,
+                                            style: TextStyle(
+                                              fontSize: 15.5,
+                                              fontWeight: FontWeight.w700,
+                                              color: pal.textPrimary,
                                             ),
-                                            Text(
-                                              locked
-                                                  ? 'Needs a paid ElevenLabs plan'
-                                                  : v.description,
-                                              style: TextStyle(
-                                                fontSize: 12.5,
-                                                color: locked
-                                                    ? AppColors.statusPaused
-                                                    : pal.textSecondary,
-                                              ),
+                                          ),
+                                          Text(
+                                            v.description,
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              color: pal.textSecondary,
                                             ),
-                                          ],
-                                        ),
+                                          ),
+                                        ],
                                       ),
-                                    ],
-                                  ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ),
@@ -948,6 +966,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
           ],
         ),
       ),
+    ),
     );
   }
 

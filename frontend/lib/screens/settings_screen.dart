@@ -128,7 +128,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                     maxLength: 36,
                     onChanged: (_) => setModal(() {}),
                     decoration: InputDecoration(
-                      labelText: 'How should I pronounce it? (optional)',
+                      labelText: 'Pronunciation (optional)',
                       hintText: 'e.g. Sah-koo-tah',
                       prefixIcon: const Icon(Icons.record_voice_over_outlined),
                       suffixIcon: TextButton.icon(
@@ -258,7 +258,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                       const SizedBox(width: 8),
                       ChoiceChip(
                         showCheckmark: false,
-                        label: const Text('Task Audit SQLite'),
+                        label: const Text('Task History'),
                         selected: showAudit,
                         onSelected: (_) async {
                           if (!loadedAudit && db != null) {
@@ -542,11 +542,59 @@ class _SettingsScreenState extends State<SettingsScreen>
                 ],
                 if (feedback != null) ...[
                   const SizedBox(height: 10),
-                  Text(
-                    feedback!,
-                    style: TextStyle(
-                      fontWeight: FontWeight.w600,
-                      color: ok ? AppColors.statusActive : AppColors.danger,
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(11),
+                    decoration: BoxDecoration(
+                      color: ok ? pal.tealTint : pal.coralTint,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          feedback!,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: pal.textPrimary,
+                          ),
+                        ),
+                        if (!ok && !signingGoogle) ...[
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              TextButton.icon(
+                                onPressed: () async {
+                                  setModal(() {
+                                    signingGoogle = true;
+                                    feedback = null;
+                                  });
+                                  final res = await settings.connectWithGoogle();
+                                  setModal(() {
+                                    signingGoogle = false;
+                                    ok = res.ok;
+                                    feedback = res.message;
+                                  });
+                                  if (res.ok && ctx.mounted) {
+                                    await Future.delayed(
+                                        const Duration(milliseconds: 600));
+                                    if (ctx.mounted) Navigator.pop(ctx);
+                                  }
+                                },
+                                icon: const Icon(Icons.refresh_rounded, size: 16),
+                                label: const Text('Retry'),
+                              ),
+                              if (!showAppPassword)
+                                TextButton(
+                                  onPressed: () =>
+                                      setModal(() => showAppPassword = true),
+                                  child: const Text('Use app password instead'),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                 ],
@@ -735,66 +783,52 @@ class _SettingsScreenState extends State<SettingsScreen>
                 ),
                 const SizedBox(height: 10),
                 ...VoiceService.curatedVoices.map((v) {
-                  final locked = v.isCustom && voice.customVoiceLocked;
-                  final sel = voice.selectedVoiceId == v.id && !locked;
+                  final sel = voice.selectedVoiceId == v.id;
                   return Container(
                     margin: const EdgeInsets.only(bottom: 8),
                     decoration: BoxDecoration(
-                      color: locked
-                          ? pal.cardSubtle
-                          : (sel ? pal.tealTint : pal.cardSubtle),
+                      color: sel ? pal.tealTint : pal.cardSubtle,
                       borderRadius: BorderRadius.circular(14),
                       border: Border.all(
                           color: sel ? AppColors.pastelTeal : pal.border),
                     ),
                     child: Pressable(
-                      onTap: locked ? null : () => voice.selectVoice(v.id),
+                      onTap: () => voice.selectVoice(v.id),
                       borderRadius: BorderRadius.circular(14),
-                      child: Opacity(
-                        opacity: locked ? 0.62 : 1.0,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 14, vertical: 11),
-                          child: Row(
-                            children: [
-                              Icon(
-                                locked
-                                    ? Icons.lock_outline_rounded
-                                    : (sel
-                                        ? Icons.radio_button_checked_rounded
-                                        : Icons.radio_button_off_rounded),
-                                size: 20,
-                                color: locked
-                                    ? pal.textTertiary
-                                    : (sel
-                                        ? AppColors.statusActive
-                                        : pal.textTertiary),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(v.name,
-                                        style: TextStyle(
-                                            fontWeight: FontWeight.w700,
-                                            color: pal.textPrimary)),
-                                    Text(
-                                      locked
-                                          ? 'Needs a paid ElevenLabs plan'
-                                          : v.description,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 14, vertical: 11),
+                        child: Row(
+                          children: [
+                            Icon(
+                              sel
+                                  ? Icons.radio_button_checked_rounded
+                                  : Icons.radio_button_off_rounded,
+                              size: 20,
+                              color: sel
+                                  ? AppColors.statusActive
+                                  : pal.textTertiary,
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(v.name,
                                       style: TextStyle(
-                                        fontSize: 12,
-                                        color: locked
-                                            ? AppColors.statusPaused
-                                            : pal.textSecondary,
-                                      ),
+                                          fontWeight: FontWeight.w700,
+                                          color: pal.textPrimary)),
+                                  Text(
+                                    v.description,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: pal.textSecondary,
                                     ),
-                                  ],
-                                ),
+                                  ),
+                                ],
                               ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -927,6 +961,17 @@ class _SettingsScreenState extends State<SettingsScreen>
                   () => localNotif?.requestSinglePermission(
                       Permission.ignoreBatteryOptimizations),
                 ),
+                if (!(localNotif?.batteryOptIgnored ?? true))
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2, bottom: 4),
+                    child: Text(
+                      'Allow Unrestricted Battery so reminders still fire while the screen is locked.',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: pal.textSecondary,
+                      ),
+                    ),
+                  ),
                 const SizedBox(height: 10),
                 SizedBox(
                   width: double.infinity,
@@ -1240,7 +1285,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                           child: Padding(
                             padding: const EdgeInsets.symmetric(vertical: 4),
                             child: Text(
-                                'Version ${updater?.currentVersion ?? '2.0.3'}',
+                                'Version ${updater?.currentVersion ?? '2.0.4'}',
                                 style: TextStyle(
                                     fontSize: 13, color: pal.textSecondary)),
                           ),
@@ -1262,7 +1307,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                             Text(
                               updater.updateAvailable &&
                                       updater.latestRelease != null
-                                  ? 'Update v${updater.latestRelease!.version} available'
+                                  ? 'Update available v${updater.latestRelease!.version}'
                                   : 'App Updates',
                               style: TextStyle(
                                 fontWeight: FontWeight.w700,
@@ -1271,15 +1316,15 @@ class _SettingsScreenState extends State<SettingsScreen>
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              updater.errorMessage ??
-                                  updater.statusMessage ??
-                                  (updater.isConfigured
-                                      ? 'Tap to check private GitHub Releases'
-                                      : 'Add GITHUB_REPO & GITHUB_TOKEN to enable'),
+                              updater.isConfigured
+                                  ? (updater.errorMessage ??
+                                      updater.statusMessage ??
+                                      'Check if a newer version is available')
+                                  : "Updates aren't available in this build.",
                               style: TextStyle(
                                 fontSize: 12.5,
-                                color: updater.errorMessage != null
-                                    ? AppColors.danger
+                                color: !updater.isConfigured
+                                    ? pal.textSecondary
                                     : (updater.updateAvailable
                                         ? AppColors.statusActive
                                         : pal.textSecondary),

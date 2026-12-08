@@ -4,10 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:quick_actions/quick_actions.dart';
+import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/task_provider.dart';
 import '../services/app_updater_service.dart';
 import '../services/briefing_service.dart';
+import '../services/google_auth_service.dart';
+import '../services/local_notification_service.dart';
+import '../services/secret_store_service.dart';
 import '../services/voice_service.dart';
 import '../theme/app_colors.dart';
 import '../widgets/pressable.dart';
@@ -38,6 +42,57 @@ class _MainNavigationState extends State<MainNavigation>
       const Duration(seconds: 45),
       (_) => _checkForegroundBriefing(),
     );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final notif = context.read<LocalNotificationService?>();
+      if (notif != null) {
+        if (notif.pendingOpenChat) {
+          notif.clearPendingOpenChat();
+          _openChatFromNotification();
+        }
+        notif.onNotificationTap = (payload) {
+          if (!mounted) return;
+          if (payload != null && payload.contains('briefing')) {
+            final voice = context.read<VoiceService>();
+            final settings = context.read<SettingsProvider>();
+            if (voice.readUpdatesAloud) {
+              context
+                  .read<BriefingService>()
+                  .buildTodayBriefing(
+                    userName: settings.userName,
+                    spokenName: settings.spokenName,
+                  )
+                  .then((b) => voice.speak(b.speechText));
+            }
+          }
+          _openChatFromNotification();
+        };
+        notif.onTaskDoneFromNotification = () {
+          if (mounted) {
+            context.read<TaskProvider>().loadTasks();
+          }
+        };
+      }
+      final voice = context.read<VoiceService>();
+      voice.onVolumeHint = (msg) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(msg),
+              duration: const Duration(seconds: 4),
+            ),
+          );
+      };
+    });
+  }
+
+  void _openChatFromNotification() {
+    if (!mounted) return;
+    context.read<ChatProvider>().reloadActiveConversation();
+    context.read<TaskProvider>().loadTasks();
+    _onTabSelected(1);
   }
 
   void _initLauncherShortcuts() {
@@ -79,6 +134,11 @@ class _MainNavigationState extends State<MainNavigation>
     if (state == AppLifecycleState.resumed && mounted) {
       context.read<SettingsProvider>().refreshCalendarAccess();
       context.read<TaskProvider>().loadTasks();
+      context.read<ChatProvider>().reloadActiveConversation();
+      final secrets = context.read<SecretStoreService?>();
+      if (secrets != null && secrets.hasGoogleAuth) {
+        unawaited(context.read<GoogleAuthService?>()?.restoreSessionSilently());
+      }
       _checkForegroundBriefing();
     }
   }
@@ -146,8 +206,15 @@ class _MainNavigationState extends State<MainNavigation>
       (icon: Icons.settings_rounded, label: 'Settings'),
     ];
 
-    return Scaffold(
-      backgroundColor: pal.bg,
+    return PopScope(
+      canPop: _currentIndex == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _currentIndex != 0) {
+          _onTabSelected(0);
+        }
+      },
+      child: Scaffold(
+        backgroundColor: pal.bg,
       body: AnimatedSwitcher(
         duration: const Duration(milliseconds: 240),
         switchInCurve: Curves.easeOutCubic,
@@ -285,6 +352,7 @@ class _MainNavigationState extends State<MainNavigation>
             },
           ),
         ),
+      ),
       ),
     );
   }

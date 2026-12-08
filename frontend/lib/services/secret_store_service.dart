@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Holds compile-time AI/Voice keys (never shown or edited in UI) and
 /// encrypted user-linked email/Google/fallback credentials via Android Keystore.
@@ -8,14 +9,14 @@ class SecretStoreService extends ChangeNotifier {
   static const String _buildGeminiModel = String.fromEnvironment('GEMINI_MODEL');
   static const String _buildElevenLabsKey =
       String.fromEnvironment('ELEVENLABS_API_KEY');
-  static const String _buildElevenLabsVoiceId =
-      String.fromEnvironment('ELEVENLABS_VOICE_ID');
   static const String _buildGmailAddress =
       String.fromEnvironment('GMAIL_ADDRESS');
   static const String _buildGmailAppPassword =
       String.fromEnvironment('GMAIL_APP_PASSWORD');
   static const String _buildCalendarIcalUrl =
       String.fromEnvironment('CALENDAR_ICAL_URL');
+  static const String _buildGoogleWebClientId =
+      String.fromEnvironment('GOOGLE_WEB_CLIENT_ID');
   static const String _buildGithubRepo =
       String.fromEnvironment('GITHUB_REPO');
   static const String _buildGithubToken =
@@ -27,11 +28,12 @@ class SecretStoreService extends ChangeNotifier {
   static const String kGoogleEmail = 'iky_secret_google_email';
   static const String kGoogleAccessToken = 'iky_secret_google_access_token';
   static const String kDiscoveredGeminiModel = 'iky_discovered_gemini_model';
+  static const String _prefGoogleEmailBackup = 'iky_connected_google_email';
+  static const String _prefAppPasswordEmailBackup = 'iky_connected_app_email';
 
   static const String defaultGeminiModel = 'gemini-3.1-flash-lite';
-  static const String customElevenLabsVoiceId = '56AoDkrOh6qfVPDXZ7Pt';
   static const String aliceElevenLabsVoiceId = 'Xb7hH8MSUJpSbSDYk0k2';
-  static const String defaultElevenLabsVoiceId = customElevenLabsVoiceId;
+  static const String defaultElevenLabsVoiceId = aliceElevenLabsVoiceId;
 
   final FlutterSecureStorage? _storage;
   final Map<String, String> _cache = {};
@@ -72,10 +74,7 @@ class SecretStoreService extends ChangeNotifier {
   /// Build-time only; never stored in SharedPreferences or exposed to UI.
   String get elevenlabsApiKey => _buildElevenLabsKey.trim();
 
-  String get defaultVoiceId {
-    final v = _buildElevenLabsVoiceId.trim();
-    return v.isNotEmpty ? v : defaultElevenLabsVoiceId;
-  }
+  String get defaultVoiceId => defaultElevenLabsVoiceId;
 
   String get gmailAddress => _getSecure(kGmailAddress, _buildGmailAddress);
   String get gmailAppPassword =>
@@ -83,13 +82,15 @@ class SecretStoreService extends ChangeNotifier {
           .replaceAll(RegExp(r'\s+'), '');
   String get calendarIcalUrl =>
       _getSecure(kCalendarIcalUrl, _buildCalendarIcalUrl);
+  String get googleWebClientId => _buildGoogleWebClientId.trim();
 
   String get googleEmail => _getSecure(kGoogleEmail, '');
   String get googleAccessToken => _getSecure(kGoogleAccessToken, '');
 
   bool get hasGemini => geminiApiKey.isNotEmpty;
   bool get hasElevenLabs => elevenlabsApiKey.isNotEmpty;
-  bool get hasGoogleAuth =>
+  bool get hasGoogleAuth => googleEmail.isNotEmpty;
+  bool get hasGoogleToken =>
       googleEmail.isNotEmpty && googleAccessToken.isNotEmpty;
   bool get hasAppPassword =>
       gmailAddress.isNotEmpty && gmailAppPassword.isNotEmpty;
@@ -121,13 +122,29 @@ class SecretStoreService extends ChangeNotifier {
       ];
       for (final k in keys) {
         final v = await _storage!.read(key: k);
-        if (v != null) {
+        if (v != null && v.trim().isNotEmpty) {
           _cache[k] = v;
         }
       }
     } catch (e) {
       debugPrint('SecretStoreService init warning: ${e.runtimeType}');
     }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if ((_cache[kGoogleEmail] ?? '').trim().isEmpty) {
+        final backupEmail = prefs.getString(_prefGoogleEmailBackup) ?? '';
+        if (backupEmail.trim().isNotEmpty) {
+          _cache[kGoogleEmail] = backupEmail.trim();
+        }
+      }
+      if ((_cache[kGmailAddress] ?? '').trim().isEmpty) {
+        final backupAppEmail =
+            prefs.getString(_prefAppPasswordEmailBackup) ?? '';
+        if (backupAppEmail.trim().isNotEmpty) {
+          _cache[kGmailAddress] = backupAppEmail.trim();
+        }
+      }
+    } catch (_) {}
     _loaded = true;
     notifyListeners();
   }
@@ -184,6 +201,17 @@ class SecretStoreService extends ChangeNotifier {
       );
     }
     await _writeKey(kCalendarIcalUrl, calendarIcalUrl);
+    if (_storage != null && gmailAddress != null) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        if (gmailAddress.trim().isEmpty) {
+          await prefs.remove(_prefAppPasswordEmailBackup);
+        } else {
+          await prefs.setString(
+              _prefAppPasswordEmailBackup, gmailAddress.trim());
+        }
+      } catch (_) {}
+    }
     notifyListeners();
   }
 
@@ -193,12 +221,24 @@ class SecretStoreService extends ChangeNotifier {
   }) async {
     await _writeKey(kGoogleEmail, email);
     await _writeKey(kGoogleAccessToken, accessToken);
+    if (_storage != null && email.trim().isNotEmpty) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_prefGoogleEmailBackup, email.trim());
+      } catch (_) {}
+    }
     notifyListeners();
   }
 
   Future<void> clearGoogleAccount() async {
     await _writeKey(kGoogleEmail, '');
     await _writeKey(kGoogleAccessToken, '');
+    if (_storage != null) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove(_prefGoogleEmailBackup);
+      } catch (_) {}
+    }
     notifyListeners();
   }
 

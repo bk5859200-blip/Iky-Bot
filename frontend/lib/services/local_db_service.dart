@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 import '../models/chat_message.dart';
@@ -383,6 +384,21 @@ class LocalDbService {
       });
     } catch (_) {}
   }
+
+  Future<void> recordTaskAuditEvent({
+    required String taskId,
+    required String title,
+    required String action,
+    required String caller,
+    String? reason,
+  }) =>
+      _recordTaskAudit(
+        taskId: taskId,
+        title: title,
+        action: action,
+        caller: caller,
+        reason: reason,
+      );
 
   Future<List<Map<String, dynamic>>> listTaskAuditLogs({int limit = 100}) async {
     await initializeAndSeed();
@@ -1007,6 +1023,43 @@ class LocalDbService {
         whereArgs: [conversationId],
       );
     }
+  }
+
+  /// Appends a system/assistant message (such as a fired reminder record) into
+  /// the active conversation so it appears directly in Chat when opened.
+  Future<String> appendSystemChatMessage({
+    required String text,
+    String? preferredConversationId,
+  }) async {
+    await initializeAndSeed();
+    String? convId = preferredConversationId;
+    if ((convId == null || convId.isEmpty) && !inMemoryOnly) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        convId = prefs.getString('iky_active_conversation_id');
+      } catch (_) {}
+    }
+    if ((convId == null || convId.isEmpty)) {
+      final existing = await listConversations();
+      if (existing.isNotEmpty) {
+        convId = existing.first.id;
+      }
+    }
+    final ensuredId = await ensureConversation(convId);
+    if (!inMemoryOnly) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('iky_active_conversation_id', ensuredId);
+      } catch (_) {}
+    }
+    final msg = ChatMessage(
+      id: 'rem_msg_${_uuid.v4().substring(0, 10)}',
+      text: text,
+      isUser: false,
+      timestamp: DateTime.now(),
+    );
+    await addMessage(conversationId: ensuredId, message: msg);
+    return ensuredId;
   }
 
   Future<void> updateMessageConfirmation(

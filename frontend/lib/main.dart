@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'providers/chat_provider.dart';
 import 'providers/settings_provider.dart';
@@ -29,6 +30,7 @@ final GlobalKey<ScaffoldMessengerState> ikyMessengerKey =
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
 
   await DiagnosticLogService.instance.initialize();
 
@@ -50,7 +52,7 @@ void main() async {
       BriefingService(dbService, emailService, calendarService);
   final voiceService = VoiceService(secretStore);
 
-  voiceService.onVoiceUnavailable = (msg) {
+  void showSnackHint(String msg) {
     ikyMessengerKey.currentState?.showSnackBar(
       SnackBar(
         content: Text(msg),
@@ -58,7 +60,10 @@ void main() async {
         behavior: SnackBarBehavior.floating,
       ),
     );
-  };
+  }
+
+  voiceService.onVoiceUnavailable = showSnackHint;
+  voiceService.onVolumeHint = showSnackHint;
 
   await AlarmAudioService.initialize();
   final localNotificationService = LocalNotificationService();
@@ -75,8 +80,10 @@ void main() async {
     briefing: briefingService,
   );
   unawaited(agentService.discoverFastestModel());
-  unawaited(voiceService.probeCustomVoiceSilently());
   unawaited(updaterService.checkDailyInBackground());
+  if (secretStore.hasGoogleAuth) {
+    unawaited(googleAuthService.restoreSessionSilently());
+  }
 
   final settingsProvider = SettingsProvider(
     secrets: secretStore,
@@ -114,6 +121,9 @@ void main() async {
     getSpokenName: () => settingsProvider.spokenName,
   );
 
+  localNotificationService.onTaskDoneFromNotification =
+      () => unawaited(taskProvider.loadTasks());
+
   final chatProvider = ChatProvider(
     db: dbService,
     agent: agentService,
@@ -130,6 +140,7 @@ void main() async {
         ChangeNotifierProvider.value(value: secretStore),
         ChangeNotifierProvider.value(value: updaterService),
         Provider.value(value: dbService),
+        Provider.value(value: googleAuthService),
         Provider.value(value: emailService),
         Provider.value(value: calendarService),
         Provider.value(value: briefingService),

@@ -207,8 +207,12 @@ class _ChatScreenState extends State<ChatScreen> {
                         await voiceService.stopListening();
                       } else {
                         await voiceService.startListening(
-                          onResult: (spokenText) {
-                            _textController.text = spokenText;
+                          onPartialResult: (partialText) {
+                            _textController.text = partialText;
+                          },
+                          onFinalResult: (spokenText) {
+                            _textController.clear();
+                            _sendPrompt(spokenText);
                           },
                         );
                       }

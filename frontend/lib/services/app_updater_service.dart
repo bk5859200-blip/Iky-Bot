@@ -46,8 +46,8 @@ class AppUpdaterService extends ChangeNotifier {
   final bool _skipPlatformInit;
   final String? _versionOverride;
 
-  String _currentVersion = '2.0.3';
-  String _buildNumber = '203';
+  String _currentVersion = '2.0.4';
+  String _buildNumber = '204';
   bool _isChecking = false;
   bool _isDownloading = false;
   double _downloadProgress = 0.0;
@@ -206,8 +206,8 @@ class AppUpdaterService extends ChangeNotifier {
   Future<bool> checkForUpdate({bool silent = false}) async {
     if (!isConfigured) {
       if (!silent) {
-        _statusMessage = 'Updater is not configured in this build.';
-        _errorMessage = 'Add GITHUB_REPO and GITHUB_TOKEN to env.json to enable.';
+        _statusMessage = "Updates aren't available in this build.";
+        _errorMessage = null;
         notifyListeners();
       }
       return false;
@@ -216,7 +216,7 @@ class AppUpdaterService extends ChangeNotifier {
     _isChecking = true;
     if (!silent) {
       _errorMessage = null;
-      _statusMessage = 'Checking for updates...';
+      _statusMessage = 'Checking...';
     }
     notifyListeners();
 
@@ -247,21 +247,8 @@ class AppUpdaterService extends ChangeNotifier {
         _updateAvailable = false;
         _latestRelease = null;
         if (!silent) {
-          _statusMessage = "You're on the latest version (v$_currentVersion).";
+          _statusMessage = "You're up to date";
           _errorMessage = null;
-        }
-        return false;
-      }
-
-      if (resp.statusCode == 401 || resp.statusCode == 403) {
-        DiagnosticLogService.instance.log(
-          'Updater',
-          'GitHub check HTTP ${resp.statusCode}',
-        );
-        if (!silent) {
-          _errorMessage =
-              'GitHub updater token missing or expired (HTTP ${resp.statusCode}).';
-          _statusMessage = null;
         }
         return false;
       }
@@ -269,10 +256,10 @@ class AppUpdaterService extends ChangeNotifier {
       if (resp.statusCode != 200) {
         DiagnosticLogService.instance.log(
           'Updater',
-          'GitHub check HTTP ${resp.statusCode}',
+          'Release check returned HTTP ${resp.statusCode}',
         );
         if (!silent) {
-          _errorMessage = 'Could not reach GitHub releases (HTTP ${resp.statusCode}).';
+          _errorMessage = "Couldn't check for updates right now. Try again later.";
           _statusMessage = null;
         }
         return false;
@@ -283,7 +270,7 @@ class AppUpdaterService extends ChangeNotifier {
       if (release == null) {
         _updateAvailable = false;
         if (!silent) {
-          _statusMessage = "You're on the latest version (v$_currentVersion).";
+          _statusMessage = "You're up to date";
           _errorMessage = null;
         }
         return false;
@@ -293,8 +280,8 @@ class AppUpdaterService extends ChangeNotifier {
       _updateAvailable = compareSemver(release.version, _currentVersion) > 0;
       _errorMessage = null;
       _statusMessage = _updateAvailable
-          ? 'Update v${release.version} available'
-          : "You're up to date (v$_currentVersion)";
+          ? 'Update available v${release.version}'
+          : "You're up to date";
 
       if (!_skipPlatformInit) {
         final prefs = await SharedPreferences.getInstance();
@@ -304,13 +291,13 @@ class AppUpdaterService extends ChangeNotifier {
       return _updateAvailable;
     } on SocketException {
       if (!silent) {
-        _errorMessage = 'Offline — connect to the internet to check for updates.';
+        _errorMessage = "Couldn't check for updates right now. Try again later.";
         _statusMessage = null;
       }
       return false;
     } on TimeoutException {
       if (!silent) {
-        _errorMessage = 'Update check timed out. Try again in a moment.';
+        _errorMessage = "Couldn't check for updates right now. Try again later.";
         _statusMessage = null;
       }
       return false;
@@ -320,7 +307,7 @@ class AppUpdaterService extends ChangeNotifier {
         'Check failed: ${e.runtimeType}',
       );
       if (!silent) {
-        _errorMessage = 'Update check failed (${e.runtimeType}).';
+        _errorMessage = "Couldn't check for updates right now. Try again later.";
         _statusMessage = null;
       }
       return false;
@@ -462,7 +449,7 @@ class AppUpdaterService extends ChangeNotifier {
         'Updater',
         'Download failed: ${e.runtimeType}',
       );
-      _errorMessage = 'Download failed: ${e.toString()}';
+      _errorMessage = "Couldn't download the update right now. Try again later.";
       _statusMessage = null;
       return (ok: false, message: _errorMessage!, needsPermission: false);
     } finally {

@@ -9,10 +9,10 @@ $keys = @(
     "GEMINI_API_KEY",
     "GEMINI_MODEL",
     "ELEVENLABS_API_KEY",
-    "ELEVENLABS_VOICE_ID",
     "GMAIL_ADDRESS",
     "GMAIL_APP_PASSWORD",
     "CALENDAR_ICAL_URL",
+    "GOOGLE_WEB_CLIENT_ID",
     "GITHUB_REPO",
     "GITHUB_TOKEN"
 )
@@ -42,7 +42,6 @@ if (Test-Path $EnvPath) {
 }
 
 $map["GEMINI_MODEL"] = "gemini-3.1-flash-lite"
-$map["ELEVENLABS_VOICE_ID"] = "56AoDkrOh6qfVPDXZ7Pt"
 
 $json = $map | ConvertTo-Json -Depth 2
 $outDir = Split-Path -Parent $OutPath

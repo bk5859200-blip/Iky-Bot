@@ -404,21 +404,20 @@ class SettingsProvider extends ChangeNotifier {
   Future<bool> scheduleOneMinuteSpokenReminder() async {
     if (_notifications == null) return false;
     final cleanSpoken = spokenName;
+    final cleanDisplay = _userName.trim();
     final spoken = cleanSpoken.isNotEmpty
         ? 'Hey $cleanSpoken, your one-minute reminder just went off.'
         : 'Your one-minute reminder just went off.';
-    final body = _userName.trim().isNotEmpty
-        ? 'Hey ${_userName.trim()}, your 1-minute spoken reminder just fired.'
-        : 'Your 1-minute spoken reminder just fired.';
     return _notifications!.scheduleSpokenOneShot(
       id: 95001,
       delay: const Duration(minutes: 1),
-      title: 'Iky Reminder',
-      body: body,
+      title: 'Quick Reminder',
+      body: '1-minute spoken reminder',
       payload: 'reminder_1m',
       voiceService: _voice,
       spokenText: spoken,
       spokenName: cleanSpoken,
+      userName: cleanDisplay,
     );
   }
 }

@@ -18,6 +18,7 @@ import 'package:iky_bot/screens/home_screen.dart';
 import 'package:iky_bot/screens/onboarding_screen.dart';
 import 'package:iky_bot/screens/settings_screen.dart';
 import 'package:iky_bot/screens/tasks_screen.dart';
+import 'package:iky_bot/services/alarm_audio_service.dart';
 import 'package:iky_bot/services/app_updater_service.dart';
 import 'package:iky_bot/services/briefing_service.dart';
 import 'package:iky_bot/services/calendar_service.dart';
@@ -77,7 +78,7 @@ class _TestHarness {
       secrets: secrets,
       httpClient: httpClient,
       skipPlatformInit: true,
-      versionOverride: '2.0.3',
+      versionOverride: '2.0.4',
     );
     agent = GeminiAgentService(
       secrets: secrets,
@@ -122,7 +123,8 @@ class _TestHarness {
     settings.onProfileNameChanged = chat.refreshGreetingIfApplicable;
   }
 
-  Widget wrap(Widget child, {ThemeMode themeMode = ThemeMode.light}) {
+  Widget wrap(Widget child,
+      {ThemeMode themeMode = ThemeMode.light, double textScale = 1.0}) {
     return MultiProvider(
       providers: [
         ChangeNotifierProvider.value(value: secrets),
@@ -141,6 +143,12 @@ class _TestHarness {
         theme: AppTheme.lightTheme,
         darkTheme: AppTheme.darkTheme,
         themeMode: themeMode,
+        builder: (context, inner) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            textScaler: TextScaler.linear(textScale),
+          ),
+          child: inner ?? const SizedBox.shrink(),
+        ),
         home: child,
       ),
     );
@@ -148,11 +156,11 @@ class _TestHarness {
 }
 
 void main() {
-  group('v2.0.2 Core Services & Bugfixes', () {
-    test('SecretStoreService defaults to My voice & strips pasted App Password spaces', () async {
+  group('v2.0.4 Core Services & Bugfixes', () {
+    test('SecretStoreService defaults to Alice & strips pasted App Password spaces', () async {
       final store = SecretStoreService(skipPlatformInit: true);
       expect(store.geminiModel, 'gemini-3.1-flash-lite');
-      expect(store.defaultVoiceId, '56AoDkrOh6qfVPDXZ7Pt');
+      expect(store.defaultVoiceId, SecretStoreService.aliceElevenLabsVoiceId);
 
       await store.saveLinkedAccounts(
         gmailAddress: 'alex@example.com',
@@ -164,9 +172,11 @@ void main() {
       expect(store.hasGmail, isFalse);
     });
 
-    test('VoiceService puts My voice first, tries it first, and shows clear notice on 402 -> Alice', () async {
-      expect(VoiceService.curatedVoices.first.name, 'My voice');
-      expect(VoiceService.curatedVoices.first.id, '56AoDkrOh6qfVPDXZ7Pt');
+    test('VoiceService keeps only Alice, Lily, Sarah and defaults to Alice', () async {
+      expect(
+        VoiceService.curatedVoices.map((v) => v.name).toList(),
+        ['Alice', 'Lily', 'Sarah'],
+      );
 
       final cleaned = VoiceService.prepareForSpeech(
         '### Good morning!\n• Revise **DBMS** at 07:00 and meet at 14:30 😊 https://example.com',
@@ -177,36 +187,21 @@ void main() {
       expect(cleaned, contains('seven a.m.'));
       expect(cleaned, contains('two thirty p.m.'));
 
-      // Track call order: My voice MUST be called before Alice
       final calledVoices = <String>[];
       final client = MockClient((req) async {
         final segs = req.url.pathSegments;
-        final vid = segs.isNotEmpty ? segs.last : '';
-        calledVoices.add(vid);
-        if (vid == '56AoDkrOh6qfVPDXZ7Pt') {
-          return http.Response('{"detail":"payment_required"}', 402);
-        }
+        calledVoices.add(segs.isNotEmpty ? segs.last : '');
         return http.Response.bytes(List<int>.filled(256, 1), 200);
       });
 
       final h = _TestHarness(httpClient: client);
       h.secrets.setTestOverrides(elevenLabsKey: 'sk_test');
-      final notices = <String>[];
-      h.voice.onVoiceUnavailable = notices.add;
 
-      expect(h.voice.selectedVoiceId, '56AoDkrOh6qfVPDXZ7Pt');
+      expect(h.voice.selectedVoiceId, SecretStoreService.aliceElevenLabsVoiceId);
       await h.voice.speak('Hello Alex. Ready now.', isPreview: true);
       await Future.delayed(const Duration(milliseconds: 80));
 
-      expect(calledVoices.first, '56AoDkrOh6qfVPDXZ7Pt');
-      expect(calledVoices, contains('Xb7hH8MSUJpSbSDYk0k2'));
-      expect(h.voice.customVoiceLocked, isTrue);
-      expect(notices.length, 1);
-      expect(notices.single, VoiceService.customVoicePaidPlanNotice);
-
-      // Subsequent speak uses Alice directly without repeating paid-plan notice
-      await h.voice.speak('Second line.', isPreview: true);
-      expect(notices.length, 1);
+      expect(calledVoices.first, SecretStoreService.aliceElevenLabsVoiceId);
     });
 
     test('Tasks start empty, never re-seed on delete+restart, and purge legacy defaults cleanly', () async {
@@ -314,7 +309,7 @@ void main() {
       );
       expect(hRate.agent.discoveredModel, 'gemini-3.5-flash-lite');
       expect(hRate.agent.lastErrorKind, 'http_429');
-      expect(rateRes.reply, contains('429'));
+      expect(rateRes.reply, contains('Too many requests'));
       expect(rateRes.reply.toLowerCase(), isNot(contains('timed out')));
 
       // 3. Streaming SSE preserves thoughtSignature & auto-omits thinkingConfig on gemini-3.5
@@ -448,13 +443,13 @@ void main() {
       expect(find.text('Continue with Google'), findsOneWidget);
       expect(find.text('Use an app password instead'), findsOneWidget);
 
-      // Open Settings and verify My voice, 24h toggle, Version 2.0.3 & 7-tap hidden log
+      // Open Settings and verify only Alice/Lily/Sarah, 24h toggle, neutral Updater & 7-tap hidden log
       DiagnosticLogService.instance.log('Chat', 'Sample hidden diagnostic');
       await tester.pumpWidget(h.wrap(const SettingsScreen()));
       await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text('My voice'), findsOneWidget);
       expect(find.text('Alice'), findsOneWidget);
-      expect(find.text('56AoDkrOh6qfVPDXZ7Pt'), findsNothing);
+      expect(find.text('Lily'), findsOneWidget);
+      expect(find.text('Sarah'), findsOneWidget);
 
       await tester.drag(find.byType(ListView), const Offset(0, -600));
       await tester.pumpAndSettle();
@@ -462,15 +457,17 @@ void main() {
 
       await tester.drag(find.byType(ListView), const Offset(0, -1400));
       await tester.pumpAndSettle();
-      expect(find.text('Version 2.0.3'), findsOneWidget);
+      expect(find.text('Version 2.0.4'), findsOneWidget);
+      expect(find.text("Updates aren't available in this build."), findsOneWidget);
       expect(find.text('Check for updates'), findsOneWidget);
       expect(find.text('Diagnostic & Task Audit'), findsNothing);
 
       for (int i = 0; i < 7; i++) {
-        await tester.tap(find.text('Version 2.0.3'));
+        await tester.tap(find.text('Version 2.0.4'));
       }
       await tester.pumpAndSettle();
       expect(find.text('Diagnostic & Task Audit'), findsOneWidget);
+      expect(find.text('Task History'), findsOneWidget);
     });
 
     testWidgets('ChatScreen, ChatBubble, Pressable & VoiceOrbWidget render cleanly',
@@ -692,7 +689,7 @@ void main() {
       expect(AppUpdaterService.compareSemver('2.0.2', '2.0.3'), lessThan(0));
 
       final fakeRelease = {
-        'tag_name': 'v2.0.4',
+        'tag_name': 'v2.0.5',
         'body': 'Bug fixes.\nSHA-256: `0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`',
         'assets': [
           {
@@ -701,7 +698,7 @@ void main() {
             'size': 22000000,
           },
           {
-            'name': 'IkyBot-arm64-v8a-2.0.4.apk',
+            'name': 'IkyBot-arm64-v8a-2.0.5.apk',
             'url': 'https://api.github.com/repos/u/r/releases/assets/2',
             'size': 21000000,
           },
@@ -719,7 +716,7 @@ void main() {
       );
       final hasUpdate = await h.updater.checkForUpdate();
       expect(hasUpdate, isTrue);
-      expect(h.updater.latestRelease?.assetName, 'IkyBot-arm64-v8a-2.0.4.apk');
+      expect(h.updater.latestRelease?.assetName, 'IkyBot-arm64-v8a-2.0.5.apk');
       expect(
         h.updater.latestRelease?.expectedSha256,
         '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
@@ -749,6 +746,53 @@ void main() {
       expect(h.settings.userName, 'Sakuta');
       expect(h.settings.userPronunciation, 'Sah-koo-tah');
       expect(find.text("Done - I'll call you Sakuta"), findsOneWidget);
+    });
+
+    test('Reminder message format, chat line, actions, and neutral updater strings', () async {
+      expect(
+        buildReminderNotificationBody(
+          taskTitle: 'Math',
+          note: 'WORK DONE ??',
+          userName: 'Sakuta',
+        ),
+        "WORK DONE ?? — it's time, Sakuta.",
+      );
+      expect(
+        buildReminderChatLine(taskTitle: 'Math', note: 'WORK DONE ??'),
+        'Reminder: Math - WORK DONE ??',
+      );
+      expect(
+        reminderNotificationActions().map((a) => a.title).toList(),
+        ['Done', 'Snooze 10 min'],
+      );
+
+      final h = _TestHarness();
+      final unconfiguredResult = await h.updater.checkForUpdate();
+      expect(unconfiguredResult, isFalse);
+      expect(h.updater.statusMessage, "Updates aren't available in this build.");
+      expect(h.updater.errorMessage, isNull);
+
+      final convId = await h.db.appendSystemChatMessage(
+        text: 'Reminder: Math - WORK DONE ??',
+      );
+      final msgs = await h.db.getConversationMessages(convId);
+      expect(msgs.any((m) => m.text == 'Reminder: Math - WORK DONE ??'), isTrue);
+    });
+
+    testWidgets('Screens render cleanly without overflow at 1.35x accessibility text scale',
+        (tester) async {
+      final h = _TestHarness();
+      await tester.pumpWidget(h.wrap(const HomeScreen(), textScale: 1.35));
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(find.text('Quick Actions'), findsOneWidget);
+
+      await tester.pumpWidget(h.wrap(const TasksScreen(), textScale: 1.35));
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(find.text('Tasks & Routines'), findsOneWidget);
+
+      await tester.pumpWidget(h.wrap(const SettingsScreen(), textScale: 1.35));
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(find.text('Settings'), findsOneWidget);
     });
   });
 }

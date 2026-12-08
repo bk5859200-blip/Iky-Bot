@@ -22,6 +22,8 @@
 -keep class io.flutter.plugins.localauth.** { *; }
 -keep class io.flutter.plugins.googlesignin.** { *; }
 -keep class com.google.android.gms.auth.** { *; }
+-keep class com.google.android.gms.common.** { *; }
+-keep class com.google.android.gms.tasks.** { *; }
 -dontwarn com.google.android.gms.**
 -keepclassmembers class * {
     @androidx.annotation.Keep *;

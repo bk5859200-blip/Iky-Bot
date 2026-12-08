@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:workmanager/workmanager.dart';
+import 'alarm_audio_service.dart';
 import 'email_service.dart';
 import 'google_auth_service.dart';
 import 'local_db_service.dart';
@@ -13,6 +14,9 @@ const String ikyEmailPollTaskName = 'pollNewEmails';
 void ikyCallbackDispatcher() {
   Workmanager().executeTask((taskName, inputData) async {
     try {
+      // 1. Reminder safety-net check: fires any due reminder missed by OS doze
+      await AlarmAudioService.checkDueSafetyNet();
+
       if (taskName == ikyEmailPollTaskName) {
         final secrets = SecretStoreService();
         await secrets.initialize();
@@ -32,6 +36,9 @@ void ikyCallbackDispatcher() {
         }
 
         final googleAuth = GoogleAuthService(secrets);
+        if (secrets.hasGoogleAuth) {
+          await googleAuth.restoreSessionSilently();
+        }
         final emailService = EmailService(secrets, googleAuth: googleAuth);
         final unread = await emailService.readUnreadEmails(maxResults: 8);
         final localNotif = LocalNotificationService();
@@ -52,11 +59,14 @@ void ikyCallbackDispatcher() {
           for (final task in emailTasks) {
             await localNotif.showNow(
               id: msgId.hashCode,
-              title: 'Iky • ${task.title}',
+              title: 'New Email',
               body: 'From $sender: $subject',
               payload: 'email:${task.id}',
             );
-            await db.markTaskRan(task.id);
+            await db.markTaskRan(
+              task.id,
+              caller: 'BackgroundWorker.emailPoll',
+            );
           }
         }
       }
@@ -79,9 +89,6 @@ class BackgroundWorkerService {
         ikyEmailPollTaskName,
         frequency: const Duration(minutes: 15),
         existingWorkPolicy: ExistingPeriodicWorkPolicy.keep,
-        constraints: Constraints(
-          networkType: NetworkType.connected,
-        ),
       );
     } catch (e) {
       debugPrint('Workmanager init skipped: ${e.runtimeType}');

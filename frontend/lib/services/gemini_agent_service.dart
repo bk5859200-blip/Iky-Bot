@@ -975,29 +975,29 @@ Rules:
   }) {
     final who = userName.trim().isNotEmpty ? ', ${userName.trim()}' : '';
     if (err == null) {
-      return "Couldn't reach Gemini right now$who. Your saved tasks and offline reminders still work normally.";
+      return "I couldn't reach the assistant right now$who. Your saved tasks and offline reminders still work normally.";
     }
     switch (err.kind) {
       case 'no_internet':
         return "You're offline right now$who — check Wi-Fi or mobile data. Your saved tasks and alarms still run locally.";
       case 'timeout':
-        return "Gemini took too long to respond and timed out. Give it another try in a moment.";
+        return "That took too long to come through. Give it another try in a moment.";
       case 'http_400':
-        return "Gemini couldn't process that request (HTTP 400). Try phrasing it a little differently.";
+        return "I couldn't handle that phrasing right now. Try asking a slightly different way.";
       case 'http_401':
       case 'http_403':
-        return "Your Gemini key isn't authorized for this request (HTTP ${err.code ?? 403}). Check the key or quota.";
+        return "Assistant access isn't authorized right now. Try again in a moment.";
       case 'http_404':
-        return "That Gemini model wasn't found (HTTP 404). Restarting Iky refreshes available models automatically.";
+        return "Assistant service is refreshing. Restart Iky or try again shortly.";
       case 'http_429':
-        return "Gemini rate limit reached (HTTP 429). Wait a few seconds and try again.";
+        return "Too many requests right now. Wait a few seconds and try again.";
       case 'http_500':
       case 'http_502':
       case 'http_503':
       case 'http_504':
-        return "Google's Gemini service is temporarily busy (HTTP ${err.code ?? 503}). Try again shortly.";
+        return "The assistant service is temporarily busy. Try again shortly.";
       default:
-        return "Connection hit a snag (${err.detail ?? err.kind}). Try again in a moment.";
+        return "Connection hit a snag right now. Try again in a moment.";
     }
   }
 

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../models/scheduled_task.dart';
+import '../services/alarm_audio_service.dart';
 import '../services/briefing_service.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/email_service.dart';
@@ -74,6 +75,7 @@ class TaskProvider extends ChangeNotifier {
       _tasks,
       voiceService: _voiceService,
       spokenName: _safeSpokenName(),
+      userName: _safeUserName(),
     );
   }
 
@@ -158,19 +160,21 @@ class TaskProvider extends ChangeNotifier {
 
   Future<bool> scheduleQuickOneMinuteAlert({
     required String title,
-    String description = 'Spoken reminder',
+    String description = 'One-minute spoken reminder',
     String? userName,
     String? taskId,
   }) async {
-    final spoken = (userName ?? _safeSpokenName()).trim();
+    final spoken = _safeSpokenName();
+    final display = (userName ?? _safeUserName()).trim();
     final ok = await _localNotifications?.scheduleSpokenOneShot(
       id: DateTime.now().millisecondsSinceEpoch % 8900 + 1000,
       delay: const Duration(minutes: 1),
-      title: 'Iky: $title',
+      title: title,
       body: description,
       payload: 'quick_1m',
       voiceService: _voiceService,
       spokenName: spoken,
+      userName: display,
       taskId: taskId,
       spokenText: LocalNotificationService.buildReminderSpeech(
         title: title,
@@ -220,10 +224,20 @@ class TaskProvider extends ChangeNotifier {
     }
 
     await _db.markTaskRan(task.id, caller: 'TaskProvider.runTaskNow');
+    await _db.appendSystemChatMessage(
+      text: buildReminderChatLine(
+        taskTitle: task.title,
+        note: task.description,
+      ),
+    );
     await _localNotifications?.showNow(
       id: task.id.hashCode.abs() % 89000,
-      title: 'Iky • ${task.title}',
-      body: body,
+      title: task.taskType == 'briefing' ? 'Morning Briefing' : 'Reminder',
+      body: buildReminderNotificationBody(
+        taskTitle: task.title,
+        note: body,
+        userName: display,
+      ),
       payload: task.taskType == 'briefing' ? 'briefing' : 'task:${task.id}',
     );
     await loadTasks();
