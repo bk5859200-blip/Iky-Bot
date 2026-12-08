@@ -1,67 +1,115 @@
-# Iky — Standalone Personal AI Assistant (v2.0.4)
+# Iky — Personal AI Assistant for Android
 
-> **Iky** (`com.bhargava.iky`, version `2.0.4+204`) is a 100% standalone Android personal assistant built in Flutter/Dart with zero Python or remote backend dependencies at runtime. Everything runs directly on your device: local SQLite storage (`sqflite` with WAL mode & task audit history), Android Keystore encryption (`flutter_secure_storage`), startup `ListModels`-selected streaming Gemini REST (preserving `thoughtSignature` across multi-turn function calling), **ElevenLabs** curated voices (`Alice`, `Lily`, `Sarah` — defaulting to `Alice`), **Google Sign-In + Gmail REST** (with independent App Password fallback), native Android Calendar (`device_calendar` + Google Calendar REST fallback), 12-hour **AM/PM** formatting everywhere, exact spoken reminders (`android_alarm_manager_plus` + WorkManager safety net), **Light & Dark** themes, and a token-free **Check for updates** link in Settings.
-
----
-
-## What's New in v2.0.4
-
-- **Clean Voice Lineup (`Alice`, `Lily`, `Sarah`)**:
-  - Removed custom voice entries and locked/paid-plan UI completely; kept only curated ElevenLabs voices (`Alice`, `Lily`, `Sarah`) with automatic migration to **Alice** for existing installs.
-  - Added Android media volume & ringer checks before speaking, showing **"Your phone volume is muted"** when muted or very low.
-- **Persistent Google Sign-In & App Password Route (`lib/services/google_auth_service.dart`, `secret_store_service.dart`)**:
-  - Restores signed-in sessions silently on startup and in background workers, refreshes expired access tokens cleanly via `clearAuthCache()` + `signInSilently()`, persists connected email metadata safely across app updates, and displays plain-language error messages with **Retry** + **Use app password instead** buttons (while writing diagnostic details only to the hidden 7-tap log).
-- **Simple, Token-Free Updates (`Settings → About`)**:
-  - Removed all GitHub API tokens, in-app APK downloading, `REQUEST_INSTALL_PACKAGES`, and `FileProvider`.
-  - Tapping **Check for updates** opens the public GitHub Releases page (`https://github.com/bk5859200-blip/Iky-Bot/releases/latest`) in your phone's browser with clear guidance: *"Download the newest IkyBot APK there, then tap it to install."*
-- **Reliable Reminder Notifications, Background Actions & Chat Record (`alarm_audio_service.dart`, `AndroidManifest.xml`)**:
-  - Formatted reminder notifications with title **"Reminder"**, friendly body (`"<note> — it's time, <name>."`), working background **`Done`** and **`Snooze 10 min`** actions (`ActionBroadcastReceiver`), tap-to-open **Chat**, automatic `"Reminder: <task> - <note>"` chat history logging in SQLite, WorkManager due-reminder safety-net catch-up, and unrestricted battery guidance.
-- **UI & Stability QA Polish**:
-  - Updated onboarding/settings optional label to **"Pronunciation (optional)"**, locked portrait orientation, added `PopScope` Android Back handling, fixed the Chat voice-input callback, verified `1.35x` accessibility text scaling without overflow, and passed a 2,000-event `adb monkey` stress pass on the release APK.
+**Iky** is a standalone Android personal assistant built with Flutter and Dart. It runs entirely on your phone with zero Python or remote backend servers: conversational AI powered by Gemini REST (with streaming replies and function calling), calm ElevenLabs voice synthesis, on-device SQLite storage, Android Keystore-protected email credentials, exact spoken task reminders, morning briefings, and Google/local Calendar access.
 
 ---
 
-## Building & Uploading a Release Manually (No Tokens Needed)
+## Features
 
-1. **Build the signed arm64 APK** (runs analyzer, tests, split-per-abi release build, and outputs **`IkyBot-<version>-arm64.apk`** in the project root):
+- **On-Device AI Assistant**: Streaming Gemini chat with multi-turn tool calling for tasks, reminders, emails, calendar agenda, preferences, and web search.
+- **Natural Spoken Voice**: Curated ElevenLabs voices (**Alice**, **Lily**, **Sarah**) with sentence-level streaming playback, local disk caching, and automatic mute/low-volume detection.
+- **Standalone Reminders & Morning Briefings**: Exact Android alarms (`SCHEDULE_EXACT_ALARM`) + WorkManager safety-net recovery + reboot rescheduling, **`Done`** and **`Snooze 10 min`** notification actions, and automatic chat history logging.
+- **Email & Calendar Integrations**: Connect via **Google Sign-In** (Gmail & Google Calendar REST) or independently via **Gmail App Password** (IMAP/SMTP) and Android system calendar (`device_calendar`).
+- **Privacy & Security**: All conversations, tasks, and preferences stay local in SQLite (WAL mode) and Android Keystore; optional biometric/PIN App Lock; Light & Dark Material themes; 12-hour AM/PM and 24-hour time formats.
+
+---
+
+## Screenshots
+
+Place UI screenshots under [docs/screenshots/](docs/screenshots/):
+
+| Home | Chat | Tasks & Routines | Settings |
+| :---: | :---: | :---: | :---: |
+| *Coming soon (`docs/screenshots/home.png`)* | *Coming soon (`docs/screenshots/chat.png`)* | *Coming soon (`docs/screenshots/tasks.png`)* | *Coming soon (`docs/screenshots/settings.png`)* |
+
+---
+
+## Tech Stack
+
+| Layer | Choice |
+| :--- | :--- |
+| Framework | Flutter & Dart (`app/`) |
+| State Management | `provider` |
+| AI Engine | Gemini REST API (SSE streaming + function calling, startup `ListModels` discovery) |
+| Voice Output | ElevenLabs TTS REST (`eleven_turbo_v2_5`) + `audioplayers` |
+| Speech Input | `speech_to_text` |
+| Local Storage | `sqflite` (WAL mode + `task_audit_log`), `shared_preferences`, `flutter_secure_storage` |
+| Background & Alarms | `android_alarm_manager_plus`, `flutter_local_notifications`, `workmanager` |
+| Email & Calendar | `google_sign_in` + Gmail/Calendar REST, `enough_mail` (IMAP/SMTP), `device_calendar` |
+
+---
+
+## Repository Layout
+
+```text
+Iky-Bot/
+  README.md
+  CHANGELOG.md
+  .gitignore / .gitattributes / .editorconfig
+  app/                  # Standalone Flutter Android project
+    env.example.json
+    android/
+      key.properties.example
+  docs/                 # Setup, architecture, Google OAuth, release & troubleshooting guides
+    screenshots/
+  scripts/              # Local build-config & signed release scripts
+  .github/              # GitHub Actions CI & issue/PR templates
+```
+
+> **Note**: The legacy Python backend (`v1.x`) is archived on the `archive/backend-v1` branch and `archive/backend-v1-snapshot` tag and is no longer required or used on `main`.
+
+---
+
+## Quick Start
+
+1. **Copy environment template** in `app/`:
+   - Copy `app/env.example.json` to `app/env.json` (gitignored) and add your compile-time API keys, **or** place keys in a gitignored root `.env` and run `.\scripts\make_env_json.ps1`.
+2. **Fetch dependencies & run checks**:
    ```powershell
-   .\scripts\release.ps1 -Version 2.0.4 -SkipUpload
+   cd app
+   flutter pub get
+   flutter analyze --no-fatal-infos
+   flutter test --reporter expanded
    ```
-   *(If GitHub CLI `gh` is installed and you omit `-SkipUpload`, `scripts\release.ps1` will optionally create the release for you; if `gh` is not installed, it skips upload cleanly without failing.)*
-2. **Upload manually on GitHub**:
-   - Open your repository on GitHub → **Releases** → **Draft a new release**.
-   - Set **Choose a tag** to e.g. `v2.0.4` (and a release title such as `Iky v2.0.4`).
-   - Drag and drop **`IkyBot-<version>-arm64.apk`** into the binaries attachment box.
-   - Click **Publish release**.
-3. On your phone, open **Settings → About → Check for updates** to jump directly to `releases/latest` in the browser, download the newest APK, and tap it to update.
+3. **Run on an Android phone or emulator**:
+   ```powershell
+   flutter run --dart-define-from-file=env.json
+   ```
+
+See [docs/setup.md](docs/setup.md) for full details on Android SDK setup, release signing (`app/android/key.properties.example`), and Google Cloud OAuth configuration ([docs/google-setup.md](docs/google-setup.md)).
 
 ---
 
-## Setting Up Google Sign-In (Google Cloud Console)
+## Building & Releasing
 
-Because Google Sign-In on Android ties the OAuth Client to the app's package name and signing key:
-
-1. Open **Google Cloud Console → APIs & Services → Enabled APIs** and enable **Gmail API** (and optionally **Google Calendar API**).
-2. Under **OAuth consent screen**, add the Gmail/Calendar scopes you use and add your Google account under **Test users** (while the app is in Testing status).
-3. Under **Credentials → Create Credentials → OAuth client ID → Android**, enter:
-   - **Package name**: `com.bhargava.iky`
-   - **SHA-1 certificate fingerprint**: `54:8E:39:55:09:EC:2D:1A:D6:89:69:03:8A:EB:E6:6D:F5:3F:FF:5D`
-4. *(Optional)* If you also want a Web Client ID passed via `serverClientId`, create a **Web application** OAuth client ID and set `GOOGLE_WEB_CLIENT_ID=...` in `backend/.env` before running `scripts/make_env_json.ps1`.
-5. Without Cloud Console setup, tap **"Use app password instead"** inside Iky to connect Gmail via IMAP/SMTP independently.
-
----
-
-## Deliverable & Build Details
-
-- **Package Name**: `com.bhargava.iky`
-- **Version**: `2.0.4+204`
-- **Signed Release APK**: **`IkyBot-2.0.4-arm64.apk`** (`arm64-v8a`, under 30 MB, signed with `keys/iky-release.jks`)
-- **Release Signing SHA-1**: `54:8E:39:55:09:EC:2D:1A:D6:89:69:03:8A:EB:E6:6D:F5:3F:FF:5D`
-
-### Install on Your Phone
-
-Transfer **`IkyBot-2.0.4-arm64.apk`** to your Android phone and tap to install, or via USB Debugging:
+Build and verify a signed `arm64-v8a` release APK named `IkyBot-<version>-arm64.apk`:
 
 ```powershell
-adb install -r IkyBot-2.0.4-arm64.apk
+.\scripts\release.ps1 -Version 2.0.4 -SkipUpload
 ```
+
+See [docs/release-process.md](docs/release-process.md) for release steps and manual GitHub Releases upload (`Releases -> Draft a new release -> attach APK -> Publish`).
+
+---
+
+## Documentation
+
+- [Setup & Local Build](docs/setup.md)
+- [On-Device Architecture](docs/architecture.md)
+- [Google Sign-In & Calendar OAuth Setup](docs/google-setup.md)
+- [Release Process](docs/release-process.md)
+- [Troubleshooting](docs/troubleshooting.md)
+- [Changelog](CHANGELOG.md)
+
+---
+
+## FAQ
+
+**Does Iky need a backend server or Docker container?**  
+No. Since v2.0.0, all AI calls, voice synthesis, email/calendar sync, SQLite storage, and reminder scheduling run directly on your Android phone.
+
+**Can I use Gmail without setting up a Google Cloud Console project?**  
+Yes. Tap **"Use an app password instead"** during onboarding or in **Settings → Connected Accounts** to connect Gmail over IMAP/SMTP directly.
+
+**How do app updates work?**  
+Open **Settings → About → Check for updates** to launch the GitHub Releases page in your phone's browser (`releases/latest`), download the latest APK, and tap it to install. No GitHub tokens or background self-install permissions are bundled in the app.
