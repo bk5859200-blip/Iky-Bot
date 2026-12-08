@@ -6,9 +6,12 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../providers/settings_provider.dart';
 import '../services/calendar_service.dart';
+import '../services/gemini_agent_service.dart';
 import '../services/local_notification_service.dart';
+import '../services/secret_store_service.dart';
 import '../services/voice_service.dart';
 import '../theme/app_colors.dart';
+import '../widgets/email_setup_card.dart';
 import '../widgets/iky_logo.dart';
 import '../widgets/pressable.dart';
 
@@ -24,20 +27,23 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   final PageController _pageController = PageController();
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _pronCtrl = TextEditingController();
-  final TextEditingController _emailCtrl = TextEditingController();
-  final TextEditingController _appPwdCtrl = TextEditingController();
+  final TextEditingController _geminiKeyCtrl = TextEditingController();
+  final TextEditingController _voiceKeyCtrl = TextEditingController();
 
   int _pageIndex = 0;
-  static const int _totalPages = 6;
-  bool _verifyingEmail = false;
-  bool _signingInGoogle = false;
+  static const int _totalPages = 8;
+  bool _hideGeminiKey = true;
+  bool _verifyingGemini = false;
+  bool _geminiVerifiedOk = false;
+  String? _geminiStatusMsg;
+  String? _geminiFormatWarning;
+  bool _hideVoiceKey = true;
+  bool _verifyingVoice = false;
+  bool _voiceVerifiedOk = false;
+  String? _voiceStatusMsg;
   bool _calendarBusy = false;
   bool _googleCalendarBusy = false;
   String? _calendarFeedback;
-  bool _showAppPasswordForm = false;
-  bool _hideAppPassword = true;
-  String? _emailStatusMsg;
-  bool _emailVerifiedOk = false;
 
   @override
   void initState() {
@@ -59,13 +65,16 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     _pageController.dispose();
     _nameCtrl.dispose();
     _pronCtrl.dispose();
-    _emailCtrl.dispose();
-    _appPwdCtrl.dispose();
+    _geminiKeyCtrl.dispose();
+    _voiceKeyCtrl.dispose();
     super.dispose();
   }
 
   void _nextPage() {
     if (_pageIndex == 1 && SettingsProvider.validateName(_nameCtrl.text) != null) {
+      return;
+    }
+    if (_pageIndex == 2 && !_geminiVerifiedOk) {
       return;
     }
     if (_pageIndex < _totalPages - 1) {
@@ -154,42 +163,96 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     });
   }
 
-  Future<void> _openGoogleAppPasswords() async {
-    final uri = Uri.parse('https://myaccount.google.com/apppasswords');
+  Future<void> _openGoogleAiStudio() async {
+    final uri = Uri.parse('https://aistudio.google.com/apikey');
     await launchUrl(uri, mode: LaunchMode.externalApplication);
   }
 
-  Future<void> _connectGoogle() async {
+  void _onGeminiInputChanged(String raw) {
+    final cleaned = SecretStoreService.cleanSecretInput(raw);
+    String? warn;
+    if (cleaned.isNotEmpty &&
+        !GeminiAgentService.isLikelyGeminiKeyFormat(cleaned)) {
+      warn =
+          "Keys usually start with AIza or AQ. — double-check it, or tap Verify anyway.";
+    }
     setState(() {
-      _signingInGoogle = true;
-      _emailStatusMsg = null;
-    });
-    final res = await context.read<SettingsProvider>().connectWithGoogle();
-    if (!mounted) return;
-    setState(() {
-      _signingInGoogle = false;
-      _emailVerifiedOk = res.ok;
-      _emailStatusMsg = res.message;
-      if (res.ok && res.email != null) {
-        _emailCtrl.text = res.email!;
-      }
+      _geminiVerifiedOk = false;
+      _geminiStatusMsg = null;
+      _geminiFormatWarning = warn;
     });
   }
 
-  Future<void> _verifyEmail() async {
+  Future<void> _pasteGeminiKey() async {
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    final cleaned = SecretStoreService.cleanSecretInput(clip?.text ?? '');
+    if (!mounted || cleaned.isEmpty) return;
+    _geminiKeyCtrl.text = cleaned;
+    _onGeminiInputChanged(cleaned);
+  }
+
+  Future<void> _verifyGeminiKey() async {
+    if (_verifyingGemini) return;
+    FocusScope.of(context).unfocus();
+    final cleaned = SecretStoreService.cleanSecretInput(_geminiKeyCtrl.text);
+    if (cleaned != _geminiKeyCtrl.text) {
+      _geminiKeyCtrl.text = cleaned;
+    }
     setState(() {
-      _verifyingEmail = true;
-      _emailStatusMsg = null;
+      _verifyingGemini = true;
+      _geminiStatusMsg = null;
     });
-    final res = await context.read<SettingsProvider>().verifyAndLinkEmail(
-          _emailCtrl.text,
-          _appPwdCtrl.text,
-        );
+    final agent = context.read<GeminiAgentService?>();
+    final ApiKeyVerifyResult res;
+    if (agent != null) {
+      res = await agent.verifyAndSaveApiKey(cleaned);
+    } else {
+      res = const ApiKeyVerifyResult(
+        ok: false,
+        message: 'Could not verify right now. Please restart and try again.',
+      );
+    }
     if (!mounted) return;
     setState(() {
-      _verifyingEmail = false;
-      _emailVerifiedOk = res['ok'] == true;
-      _emailStatusMsg = (res['message'] ?? '').toString();
+      _verifyingGemini = false;
+      _geminiVerifiedOk = res.ok;
+      _geminiStatusMsg = res.message;
+    });
+  }
+
+  Future<void> _openElevenLabs() async {
+    final uri = Uri.parse('https://elevenlabs.io');
+    await launchUrl(uri, mode: LaunchMode.externalApplication);
+  }
+
+  Future<void> _pasteVoiceKey() async {
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    final cleaned = SecretStoreService.cleanSecretInput(clip?.text ?? '');
+    if (!mounted || cleaned.isEmpty) return;
+    _voiceKeyCtrl.text = cleaned;
+    setState(() {
+      _voiceVerifiedOk = false;
+      _voiceStatusMsg = null;
+    });
+  }
+
+  Future<void> _verifyVoiceKey() async {
+    if (_verifyingVoice) return;
+    FocusScope.of(context).unfocus();
+    final cleaned = SecretStoreService.cleanSecretInput(_voiceKeyCtrl.text);
+    if (cleaned != _voiceKeyCtrl.text) {
+      _voiceKeyCtrl.text = cleaned;
+    }
+    setState(() {
+      _verifyingVoice = true;
+      _voiceStatusMsg = null;
+    });
+    final res = await context.read<VoiceService>().verifyAndSaveApiKey(cleaned);
+    if (!mounted) return;
+    setState(() {
+      _verifyingVoice = false;
+      _voiceVerifiedOk = res.ok;
+      _voiceStatusMsg = res.message;
     });
   }
 
@@ -204,8 +267,10 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     final spokenName = cleanPron.isNotEmpty ? cleanPron : cleanName;
     final nameError = SettingsProvider.validateName(_nameCtrl.text);
     final isNameStep = _pageIndex == 1;
-    final continueDisabled = isNameStep && nameError != null;
-    final showSkip = _pageIndex != 1 && _pageIndex < _totalPages - 1;
+    final isAiStep = _pageIndex == 2;
+    final continueDisabled =
+        (isNameStep && nameError != null) || (isAiStep && !_geminiVerifiedOk);
+    final showSkip = _pageIndex >= 3 && _pageIndex < _totalPages - 1;
 
     return PopScope(
       canPop: _pageIndex == 0,
@@ -369,7 +434,8 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                               hintText: 'e.g. Sah-koo-tah',
                               prefixIcon: const Icon(Icons.record_voice_over_outlined),
                               suffixIcon: TextButton.icon(
-                                onPressed: spokenName.isEmpty
+                                onPressed: (spokenName.isEmpty ||
+                                        !voiceService.hasVoiceKey)
                                     ? null
                                     : () => voiceService.speak(
                                           "Hello $spokenName, I'm Iky.",
@@ -386,7 +452,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                     ),
                   ),
 
-                  // 3. Link your email (Google Sign-In primary + App Password fallback)
+                  // 3. Connect your AI (Required — user's own Gemini API key)
                   _wrap(
                     child: SingleChildScrollView(
                       child: Column(
@@ -394,7 +460,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                         children: [
                           const SizedBox(height: 8),
                           Text(
-                            'Link your email',
+                            'Connect your AI',
                             style: TextStyle(
                               fontSize: 27,
                               fontWeight: FontWeight.w700,
@@ -404,186 +470,157 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                           ),
                           const SizedBox(height: 8),
                           Text(
-                            'Let Iky summarize unread mail and draft replies for you. You can skip this and link later.',
+                            'Iky uses Google Gemini with your own free API key.',
                             style: TextStyle(
-                              fontSize: 14,
+                              fontSize: 14.5,
                               color: pal.textSecondary,
                               height: 1.45,
                             ),
                           ),
-                          const SizedBox(height: 20),
-                          SizedBox(
-                            width: double.infinity,
-                            child: ElevatedButton.icon(
-                              onPressed:
-                                  _signingInGoogle ? null : _connectGoogle,
-                              style: ElevatedButton.styleFrom(
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 15),
-                              ),
-                              icon: const Icon(Icons.g_mobiledata_rounded,
-                                  size: 26),
-                              label: Text(
-                                _signingInGoogle
-                                    ? 'Connecting to Google...'
-                                    : settings.emailConnected
-                                        ? 'Google Connected (${settings.emailAddress}) ✓'
-                                        : 'Continue with Google',
-                                style: const TextStyle(
-                                  fontSize: 15.5,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
+                          const SizedBox(height: 16),
+                          Container(
+                            padding: const EdgeInsets.all(14),
+                            decoration: BoxDecoration(
+                              color: pal.yellowTint,
+                              borderRadius: BorderRadius.circular(18),
+                              border: Border.all(color: pal.border),
                             ),
-                          ),
-                          const SizedBox(height: 12),
-                          Center(
-                            child: TextButton.icon(
-                              onPressed: () => setState(() {
-                                _showAppPasswordForm = !_showAppPasswordForm;
-                              }),
-                              icon: Icon(
-                                _showAppPasswordForm
-                                    ? Icons.expand_less_rounded
-                                    : Icons.expand_more_rounded,
-                                size: 18,
-                              ),
-                              label: const Text('Use an app password instead'),
-                            ),
-                          ),
-                          if (_showAppPasswordForm) ...[
-                            const SizedBox(height: 8),
-                            Container(
-                              padding: const EdgeInsets.all(14),
-                              decoration: BoxDecoration(
-                                color: pal.yellowTint,
-                                borderRadius: BorderRadius.circular(18),
-                                border: Border.all(color: pal.border),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    'Create a 16-letter Google App Password named "Iky", then paste it below.',
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      color: pal.textSecondary,
-                                      height: 1.4,
-                                    ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '1. Sign in to Google AI Studio\n2. Tap Create API key\n3. Copy the key and paste it below',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    color: pal.textPrimary,
+                                    height: 1.5,
+                                    fontWeight: FontWeight.w500,
                                   ),
-                                  const SizedBox(height: 10),
-                                  SizedBox(
-                                    width: double.infinity,
-                                    child: OutlinedButton.icon(
-                                      onPressed: _openGoogleAppPasswords,
-                                      icon: const Icon(
-                                          Icons.open_in_new_rounded,
-                                          size: 16),
-                                      label: const Text(
-                                          'Open Google App Passwords'),
+                                ),
+                                const SizedBox(height: 10),
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: OutlinedButton.icon(
+                                    onPressed: _openGoogleAiStudio,
+                                    icon: const Icon(
+                                      Icons.open_in_new_rounded,
+                                      size: 16,
                                     ),
+                                    label:
+                                        const Text('Open Google AI Studio'),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          TextField(
+                            controller: _geminiKeyCtrl,
+                            obscureText: _hideGeminiKey,
+                            onChanged: _onGeminiInputChanged,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            decoration: InputDecoration(
+                              labelText: 'Gemini API key',
+                              hintText: 'AIza... or AQ....',
+                              prefixIcon: const Icon(Icons.key_rounded),
+                              suffixIcon: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  TextButton(
+                                    onPressed: _pasteGeminiKey,
+                                    child: const Text('Paste'),
+                                  ),
+                                  IconButton(
+                                    tooltip: _hideGeminiKey ? 'Show' : 'Hide',
+                                    icon: Icon(
+                                      _hideGeminiKey
+                                          ? Icons.visibility_outlined
+                                          : Icons.visibility_off_outlined,
+                                    ),
+                                    onPressed: () => setState(() {
+                                      _hideGeminiKey = !_hideGeminiKey;
+                                    }),
                                   ),
                                 ],
                               ),
                             ),
-                            const SizedBox(height: 12),
-                            TextField(
-                              controller: _emailCtrl,
-                              keyboardType: TextInputType.emailAddress,
-                              decoration: const InputDecoration(
-                                labelText: 'Gmail address',
-                                hintText: 'you@gmail.com',
-                                prefixIcon: Icon(Icons.mail_outline_rounded),
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            TextField(
-                              controller: _appPwdCtrl,
-                              obscureText: _hideAppPassword,
-                              decoration: InputDecoration(
-                                labelText: '16-character App Password',
-                                hintText: _emailVerifiedOk
-                                    ? 'Verified & saved'
-                                    : 'xxxx xxxx xxxx xxxx',
-                                prefixIcon: const Icon(Icons.key_rounded),
-                                suffixIcon: IconButton(
-                                  tooltip: _hideAppPassword ? 'Show' : 'Hide',
-                                  icon: Icon(
-                                    _hideAppPassword
-                                        ? Icons.visibility_outlined
-                                        : Icons.visibility_off_outlined,
-                                  ),
-                                  onPressed: () => setState(() {
-                                    _hideAppPassword = !_hideAppPassword;
-                                  }),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            SizedBox(
-                              width: double.infinity,
-                              child: OutlinedButton.icon(
-                                onPressed:
-                                    _verifyingEmail ? null : _verifyEmail,
-                                icon: Icon(
-                                  _emailVerifiedOk
-                                      ? Icons.check_circle_rounded
-                                      : Icons.verified_outlined,
-                                  size: 18,
-                                ),
-                                label: Text(_verifyingEmail
-                                    ? 'Verifying...'
-                                    : 'Verify & Link'),
+                          ),
+                          if (_geminiFormatWarning != null) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              _geminiFormatWarning!,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: pal.textSecondary,
+                                fontWeight: FontWeight.w500,
                               ),
                             ),
                           ],
-                          if (_emailStatusMsg != null) ...[
+                          const SizedBox(height: 12),
+                          SizedBox(
+                            width: double.infinity,
+                            child: ElevatedButton.icon(
+                              onPressed:
+                                  _verifyingGemini ? null : _verifyGeminiKey,
+                              icon: _verifyingGemini
+                                  ? const SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                          strokeWidth: 2),
+                                    )
+                                  : Icon(
+                                      _geminiVerifiedOk
+                                          ? Icons.check_circle_rounded
+                                          : Icons.verified_outlined,
+                                      size: 18,
+                                    ),
+                              label: Text(
+                                _verifyingGemini ? 'Verifying...' : 'Verify',
+                              ),
+                            ),
+                          ),
+                          if (_geminiStatusMsg != null) ...[
                             const SizedBox(height: 12),
                             Container(
                               width: double.infinity,
                               padding: const EdgeInsets.all(12),
                               decoration: BoxDecoration(
-                                color: _emailVerifiedOk
+                                color: _geminiVerifiedOk
                                     ? pal.tealTint
                                     : pal.coralTint,
                                 borderRadius: BorderRadius.circular(14),
                               ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    _emailStatusMsg!,
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
-                                      color: pal.textPrimary,
-                                    ),
-                                  ),
-                                  if (!_emailVerifiedOk && !_signingInGoogle) ...[
-                                    const SizedBox(height: 8),
-                                    Row(
-                                      children: [
-                                        TextButton.icon(
-                                          onPressed: _connectGoogle,
-                                          icon: const Icon(Icons.refresh_rounded,
-                                              size: 16),
-                                          label: const Text('Retry'),
-                                        ),
-                                        if (!_showAppPasswordForm)
-                                          TextButton(
-                                            onPressed: () => setState(() {
-                                              _showAppPasswordForm = true;
-                                            }),
-                                            child: const Text(
-                                                'Use app password instead'),
-                                          ),
-                                      ],
-                                    ),
-                                  ],
-                                ],
+                              child: Text(
+                                _geminiStatusMsg!,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: pal.textPrimary,
+                                ),
                               ),
                             ),
                           ],
+                          const SizedBox(height: 14),
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(Icons.lock_outline_rounded,
+                                  size: 16, color: pal.textSecondary),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'Your key stays on this phone. Requests go straight from your phone to Google.',
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    color: pal.textSecondary,
+                                    height: 1.4,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ],
                       ),
                     ),
@@ -663,35 +700,37 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                             ),
                           ),
                         ),
-                        const SizedBox(height: 10),
-                        SizedBox(
-                          width: double.infinity,
-                          child: TextButton.icon(
-                            onPressed: _googleCalendarBusy
-                                ? null
-                                : _handleGoogleCalendar,
-                            icon: _googleCalendarBusy
-                                ? const SizedBox(
-                                    width: 16,
-                                    height: 16,
-                                    child: CircularProgressIndicator(
-                                        strokeWidth: 2),
-                                  )
-                                : Icon(
-                                    settings.googleCalendarConnected
-                                        ? Icons.check_circle_rounded
-                                        : Icons.g_mobiledata_rounded,
-                                    color: settings.googleCalendarConnected
-                                        ? AppColors.statusActive
-                                        : pal.textPrimary,
-                                  ),
-                            label: Text(
-                              settings.googleCalendarConnected
-                                  ? 'Google Calendar Connected ✓'
-                                  : 'Use my Google Calendar',
+                        if (settings.hasGoogleClientId) ...[
+                          const SizedBox(height: 10),
+                          SizedBox(
+                            width: double.infinity,
+                            child: TextButton.icon(
+                              onPressed: _googleCalendarBusy
+                                  ? null
+                                  : _handleGoogleCalendar,
+                              icon: _googleCalendarBusy
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                          strokeWidth: 2),
+                                    )
+                                  : Icon(
+                                      settings.googleCalendarConnected
+                                          ? Icons.check_circle_rounded
+                                          : Icons.g_mobiledata_rounded,
+                                      color: settings.googleCalendarConnected
+                                          ? AppColors.statusActive
+                                          : pal.textPrimary,
+                                    ),
+                              label: Text(
+                                settings.googleCalendarConnected
+                                    ? 'Google Calendar Connected ✓'
+                                    : 'Use my Google Calendar',
+                              ),
                             ),
                           ),
-                        ),
+                        ],
                         if (_calendarFeedback != null) ...[
                           const SizedBox(height: 10),
                           Text(
@@ -709,7 +748,304 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                     ),
                   ),
 
-                  // 5. Permissions + Optional App Lock
+                  // 5. Link your email (optional)
+                  _wrap(
+                    child: SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const SizedBox(height: 8),
+                          Text(
+                            'Link your email (optional)',
+                            style: TextStyle(
+                              fontSize: 27,
+                              fontWeight: FontWeight.w700,
+                              color: pal.textPrimary,
+                              letterSpacing: -0.4,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            'Let Iky summarize unread mail and draft replies for you. Skip anytime and link later.',
+                            style: TextStyle(
+                              fontSize: 14,
+                              color: pal.textSecondary,
+                              height: 1.45,
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                          const EmailSetupCard(),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                  // 6. Voice (optional)
+                  _wrap(
+                    child: SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const SizedBox(height: 8),
+                          Text(
+                            'Give Iky a voice (optional)',
+                            style: TextStyle(
+                              fontSize: 27,
+                              fontWeight: FontWeight.w700,
+                              color: pal.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'Voices come from ElevenLabs and use your own free ElevenLabs API key. Skip to use Iky in text-only mode.',
+                            style: TextStyle(
+                              fontSize: 14,
+                              color: pal.textSecondary,
+                              height: 1.45,
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          Container(
+                            padding: const EdgeInsets.all(14),
+                            decoration: BoxDecoration(
+                              color: pal.yellowTint,
+                              borderRadius: BorderRadius.circular(18),
+                              border: Border.all(color: pal.border),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '1. Sign in at elevenlabs.io\n2. Open Profile -> API keys and create a key with Text to Speech permission\n3. Copy and paste it below',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    color: pal.textPrimary,
+                                    height: 1.45,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: OutlinedButton.icon(
+                                    onPressed: _openElevenLabs,
+                                    icon: const Icon(Icons.open_in_new_rounded,
+                                        size: 16),
+                                    label: const Text('Open ElevenLabs'),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: _voiceKeyCtrl,
+                            obscureText: _hideVoiceKey,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            onChanged: (_) => setState(() {
+                              _voiceVerifiedOk = false;
+                              _voiceStatusMsg = null;
+                            }),
+                            decoration: InputDecoration(
+                              labelText: 'ElevenLabs API key (optional)',
+                              hintText: 'sk_...',
+                              prefixIcon: const Icon(Icons.graphic_eq_rounded),
+                              suffixIcon: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  TextButton(
+                                    onPressed: _pasteVoiceKey,
+                                    child: const Text('Paste'),
+                                  ),
+                                  IconButton(
+                                    tooltip: _hideVoiceKey ? 'Show' : 'Hide',
+                                    icon: Icon(
+                                      _hideVoiceKey
+                                          ? Icons.visibility_outlined
+                                          : Icons.visibility_off_outlined,
+                                    ),
+                                    onPressed: () => setState(() {
+                                      _hideVoiceKey = !_hideVoiceKey;
+                                    }),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: ElevatedButton.icon(
+                                  onPressed:
+                                      _verifyingVoice ? null : _verifyVoiceKey,
+                                  icon: _verifyingVoice
+                                      ? const SizedBox(
+                                          width: 16,
+                                          height: 16,
+                                          child: CircularProgressIndicator(
+                                              strokeWidth: 2),
+                                        )
+                                      : Icon(
+                                          _voiceVerifiedOk
+                                              ? Icons.check_circle_rounded
+                                              : Icons.verified_outlined,
+                                          size: 18,
+                                        ),
+                                  label: Text(_verifyingVoice
+                                      ? 'Verifying...'
+                                      : 'Verify'),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              TextButton(
+                                onPressed: _nextPage,
+                                child: const Text('Skip for now'),
+                              ),
+                            ],
+                          ),
+                          if (_voiceStatusMsg != null) ...[
+                            const SizedBox(height: 10),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(11),
+                              decoration: BoxDecoration(
+                                color: _voiceVerifiedOk
+                                    ? pal.tealTint
+                                    : pal.coralTint,
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                              child: Text(
+                                _voiceStatusMsg!,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: pal.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 14),
+                          if (!voiceService.hasVoiceKey)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: Row(
+                                children: [
+                                  Icon(Icons.lock_outline_rounded,
+                                      size: 16, color: pal.textSecondary),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    'Add a voice key to hear Iky',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: pal.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ...VoiceService.curatedVoices.map((v) {
+                            final unlocked = voiceService.hasVoiceKey;
+                            final selected =
+                                unlocked && voiceService.selectedVoiceId == v.id;
+                            return Opacity(
+                              opacity: unlocked ? 1.0 : 0.55,
+                              child: Container(
+                                margin: const EdgeInsets.only(bottom: 8),
+                                decoration: BoxDecoration(
+                                  color: selected ? pal.tealTint : pal.card,
+                                  borderRadius: BorderRadius.circular(18),
+                                  border: Border.all(
+                                    color: selected
+                                        ? AppColors.pastelTeal
+                                        : pal.border,
+                                    width: selected ? 1.5 : 1,
+                                  ),
+                                ),
+                                child: Pressable(
+                                  onTap: unlocked
+                                      ? () => voiceService.selectVoice(v.id)
+                                      : null,
+                                  borderRadius: BorderRadius.circular(18),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 16, vertical: 12),
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          !unlocked
+                                              ? Icons.lock_outline_rounded
+                                              : (selected
+                                                  ? Icons
+                                                      .radio_button_checked_rounded
+                                                  : Icons
+                                                      .radio_button_off_rounded),
+                                          color: selected
+                                              ? AppColors.statusActive
+                                              : pal.textTertiary,
+                                        ),
+                                        const SizedBox(width: 12),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                v.name,
+                                                style: TextStyle(
+                                                  fontSize: 15,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: pal.textPrimary,
+                                                ),
+                                              ),
+                                              Text(
+                                                v.description,
+                                                style: TextStyle(
+                                                  fontSize: 12.5,
+                                                  color: pal.textSecondary,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          }),
+                          const SizedBox(height: 6),
+                          SizedBox(
+                            width: double.infinity,
+                            child: OutlinedButton.icon(
+                              onPressed: !voiceService.hasVoiceKey
+                                  ? null
+                                  : () {
+                                      final speechLine = spokenName.isNotEmpty
+                                          ? "Hello $spokenName, I'm Iky. Ready whenever you are."
+                                          : "Hello, I'm Iky. Ready whenever you are.";
+                                      voiceService.speak(speechLine,
+                                          isPreview: true);
+                                    },
+                              icon: Icon(voiceService.isSpeaking
+                                  ? Icons.graphic_eq_rounded
+                                  : Icons.play_arrow_rounded),
+                              label: Text(voiceService.isSpeaking
+                                  ? 'Speaking...'
+                                  : (cleanName.isNotEmpty
+                                      ? 'Preview "Hello $cleanName, I\'m Iky."'
+                                      : 'Preview "Hello, I\'m Iky."')),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                  // 7. Permissions + Optional App Lock
                   _wrap(
                     child: SingleChildScrollView(
                       child: Column(
@@ -798,129 +1134,46 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                     ),
                   ),
 
-                  // 6. Voice Preview
+                  // 8. Done
                   _wrap(
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        Container(
+                          padding: const EdgeInsets.all(20),
+                          decoration: BoxDecoration(
+                            color: pal.tealTint,
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(
+                            Icons.check_rounded,
+                            size: 46,
+                            color: AppColors.statusActive,
+                          ),
+                        ),
+                        const SizedBox(height: 24),
                         Text(
-                          "Pick Iky's voice",
+                          cleanName.isNotEmpty
+                              ? "You're all set, $cleanName"
+                              : "You're all set",
+                          textAlign: TextAlign.center,
                           style: TextStyle(
-                            fontSize: 27,
+                            fontSize: 28,
                             fontWeight: FontWeight.w700,
                             color: pal.textPrimary,
+                            letterSpacing: -0.5,
                           ),
                         ),
-                        const SizedBox(height: 6),
+                        const SizedBox(height: 10),
                         Text(
-                          'Tap any voice to preview how your briefings sound.',
+                          'Everything is saved safely on this phone. You can adjust any connection or permission anytime in Settings.',
+                          textAlign: TextAlign.center,
                           style: TextStyle(
-                            fontSize: 14,
+                            fontSize: 14.5,
                             color: pal.textSecondary,
+                            height: 1.5,
                           ),
                         ),
-                        const SizedBox(height: 18),
-                        ...VoiceService.curatedVoices.map((v) {
-                          final selected = voiceService.selectedVoiceId == v.id;
-                          return Container(
-                            margin: const EdgeInsets.only(bottom: 10),
-                            decoration: BoxDecoration(
-                              color: selected ? pal.tealTint : pal.card,
-                              borderRadius: BorderRadius.circular(18),
-                              border: Border.all(
-                                color: selected
-                                    ? AppColors.pastelTeal
-                                    : pal.border,
-                                width: selected ? 1.5 : 1,
-                              ),
-                            ),
-                            child: Pressable(
-                              onTap: () => voiceService.selectVoice(v.id),
-                              borderRadius: BorderRadius.circular(18),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 16, vertical: 14),
-                                child: Row(
-                                  children: [
-                                    Icon(
-                                      selected
-                                          ? Icons.radio_button_checked_rounded
-                                          : Icons.radio_button_off_rounded,
-                                      color: selected
-                                          ? AppColors.statusActive
-                                          : pal.textTertiary,
-                                    ),
-                                    const SizedBox(width: 12),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            v.name,
-                                            style: TextStyle(
-                                              fontSize: 15.5,
-                                              fontWeight: FontWeight.w700,
-                                              color: pal.textPrimary,
-                                            ),
-                                          ),
-                                          Text(
-                                            v.description,
-                                            style: TextStyle(
-                                              fontSize: 12.5,
-                                              color: pal.textSecondary,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          );
-                        }),
-                        const SizedBox(height: 8),
-                        SizedBox(
-                          width: double.infinity,
-                          child: OutlinedButton.icon(
-                            onPressed: () {
-                              final speechLine = spokenName.isNotEmpty
-                                  ? "Hello $spokenName, I'm Iky. Ready whenever you are."
-                                  : "Hello, I'm Iky. Ready whenever you are.";
-                              voiceService.speak(speechLine, isPreview: true);
-                            },
-                            icon: Icon(voiceService.isSpeaking
-                                ? Icons.graphic_eq_rounded
-                                : Icons.play_arrow_rounded),
-                            label: Text(voiceService.isSpeaking
-                                ? 'Speaking...'
-                                : (cleanName.isNotEmpty
-                                    ? 'Preview "Hello $cleanName, I\'m Iky."'
-                                    : 'Preview "Hello, I\'m Iky."')),
-                          ),
-                        ),
-                        if (voiceService.unavailableMessage != null) ...[
-                          const SizedBox(height: 10),
-                          Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(11),
-                            decoration: BoxDecoration(
-                              color: pal.yellowTint,
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(color: pal.border),
-                            ),
-                            child: Text(
-                              voiceService.unavailableMessage!,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                                color: pal.textPrimary,
-                              ),
-                            ),
-                          ),
-                        ],
                       ],
                     ),
                   ),

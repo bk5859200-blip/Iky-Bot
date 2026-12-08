@@ -5,9 +5,30 @@ import 'diagnostic_log_service.dart';
 import 'google_auth_service.dart';
 import 'secret_store_service.dart';
 
-/// Unified Gmail reader/sender supporting:
-/// 1) Primary: Google Sign-In REST API (`https://gmail.googleapis.com/gmail/v1/...`)
-/// 2) Fallback: App Password IMAP/SMTP (`enough_mail`)
+class EmailVerifyResult {
+  final bool ok;
+  final String kind;
+  final String message;
+  final bool showGmailImapHelp;
+
+  const EmailVerifyResult({
+    required this.ok,
+    required this.kind,
+    required this.message,
+    this.showGmailImapHelp = false,
+  });
+
+  Map<String, dynamic> toMap() => {
+        'ok': ok,
+        'kind': kind,
+        'message': message,
+        'showGmailImapHelp': showGmailImapHelp,
+      };
+}
+
+/// Unified email reader/sender supporting:
+/// 1) App Password / custom IMAP+SMTP (`enough_mail`)
+/// 2) Optional Google Sign-In REST API when built with `GOOGLE_WEB_CLIENT_ID`
 class EmailService {
   static const String imapHost = 'imap.gmail.com';
   static const int imapPort = 993;
@@ -18,13 +39,28 @@ class EmailService {
   final SecretStoreService _secrets;
   final GoogleAuthService? _googleAuth;
   final http.Client? _httpClient;
+  final Future<int> Function({
+    required String host,
+    required int port,
+    required bool useSsl,
+    required String username,
+    required String password,
+  })? _imapProbeOverride;
 
   EmailService(
     this._secrets, {
     GoogleAuthService? googleAuth,
     http.Client? httpClient,
+    Future<int> Function({
+      required String host,
+      required int port,
+      required bool useSsl,
+      required String username,
+      required String password,
+    })? imapProbeOverride,
   })  : _googleAuth = googleAuth,
-        _httpClient = httpClient;
+        _httpClient = httpClient,
+        _imapProbeOverride = imapProbeOverride;
 
   bool get isConfigured => _secrets.hasGmail;
 
@@ -178,10 +214,13 @@ class EmailService {
   }) async {
     final addr = _secrets.gmailAddress;
     final pwd = _secrets.gmailAppPassword;
+    final host = _secrets.imapHost;
+    final port = _secrets.imapPort;
+    final ssl = _secrets.imapUseSsl;
     final client = ImapClient(isLogEnabled: false);
     try {
       await client
-          .connectToServer(imapHost, imapPort, isSecure: true)
+          .connectToServer(host, port, isSecure: ssl)
           .timeout(const Duration(seconds: 15));
       await client.login(addr, pwd).timeout(const Duration(seconds: 10));
       await client.selectInbox().timeout(const Duration(seconds: 10));
@@ -289,6 +328,9 @@ class EmailService {
 
     final addr = _secrets.gmailAddress;
     final pwd = _secrets.gmailAppPassword;
+    final host = _secrets.imapHost;
+    final port = _secrets.imapPort;
+    final ssl = _secrets.imapUseSsl;
     final builder = MessageBuilder.prepareMultipartAlternativeMessage()
       ..from = [MailAddress(null, addr)]
       ..to = [MailAddress(null, to)]
@@ -299,7 +341,7 @@ class EmailService {
     final client = ImapClient(isLogEnabled: false);
     try {
       await client
-          .connectToServer(imapHost, imapPort, isSecure: true)
+          .connectToServer(host, port, isSecure: ssl)
           .timeout(const Duration(seconds: 15));
       await client.login(addr, pwd).timeout(const Duration(seconds: 10));
       final mailboxes = await client.listMailboxes();
@@ -371,6 +413,8 @@ class EmailService {
 
     final addr = _secrets.gmailAddress;
     final pwd = _secrets.gmailAppPassword;
+    final sHost = _secrets.smtpHost;
+    final sPort = _secrets.smtpPort;
     final builder = MessageBuilder.prepareMultipartAlternativeMessage()
       ..from = [MailAddress(null, addr)]
       ..to = [MailAddress(null, to)]
@@ -381,10 +425,12 @@ class EmailService {
     final smtp = SmtpClient('iky', isLogEnabled: false);
     try {
       await smtp
-          .connectToServer(smtpHost, smtpPort, isSecure: false)
+          .connectToServer(sHost, sPort, isSecure: sPort == 465)
           .timeout(const Duration(seconds: 15));
       await smtp.ehlo();
-      await smtp.startTls();
+      if (sPort != 465) {
+        await smtp.startTls();
+      }
       await smtp.authenticate(addr, pwd, AuthMechanism.login);
       final sendRes = await smtp.sendMessage(mimeMsg);
       if (sendRes.isFailedStatus) {
@@ -403,54 +449,165 @@ class EmailService {
     }
   }
 
-  /// Verifies pasted Gmail + 16-letter App Password (stripping spaces automatically).
+  /// Maps IMAP login errors to plain-language guidance without leaking technical text.
+  static EmailVerifyResult classifyImapError(
+    Object error, {
+    bool isGmail = true,
+  }) {
+    final low = error.toString().toLowerCase();
+    if (low.contains('imap') &&
+        (low.contains('disabled') ||
+            low.contains('not enabled') ||
+            low.contains('enable imap'))) {
+      return const EmailVerifyResult(
+        ok: false,
+        kind: 'imap_disabled',
+        showGmailImapHelp: true,
+        message:
+            'IMAP is turned off in Gmail. Enable IMAP in Gmail Forwarding and POP/IMAP settings, then try again.',
+      );
+    }
+    if (low.contains('application-specific') ||
+        low.contains('2-step') ||
+        low.contains('two-step') ||
+        low.contains('web login') ||
+        low.contains('log in via your web browser')) {
+      return const EmailVerifyResult(
+        ok: false,
+        kind: 'two_step_off',
+        message:
+            '2-Step Verification is turned off on that Google account. Turn it on in Step 1, create an App Password, and try again.',
+      );
+    }
+    if (low.contains('workspace') ||
+        low.contains('enterprise') ||
+        low.contains('admin') ||
+        low.contains('policy') ||
+        low.contains('organization') ||
+        low.contains('not allowed') ||
+        low.contains('blocked')) {
+      return const EmailVerifyResult(
+        ok: false,
+        kind: 'account_blocked',
+        message:
+            'This account type blocks App Passwords. Try another Gmail account, use Other email provider, or skip for now.',
+      );
+    }
+    if (low.contains('auth') ||
+        low.contains('invalid') ||
+        low.contains('credentials') ||
+        low.contains('authenticationfailed') ||
+        low.contains('login failed') ||
+        low.contains('bad password')) {
+      return EmailVerifyResult(
+        ok: false,
+        kind: 'wrong_password',
+        message: isGmail
+            ? 'Wrong email or App Password. Create a 16-letter App Password in Step 2 (not your normal Google password).'
+            : 'Wrong username or password. Double-check your login details and try again.',
+      );
+    }
+    if (low.contains('timeout') ||
+        low.contains('socket') ||
+        low.contains('host') ||
+        low.contains('connection') ||
+        low.contains('failed host lookup')) {
+      return const EmailVerifyResult(
+        ok: false,
+        kind: 'network',
+        message:
+            'Could not reach the mail server. Check your internet connection or server settings.',
+      );
+    }
+    return EmailVerifyResult(
+      ok: false,
+      kind: 'other',
+      message: isGmail
+          ? 'Could not sign in with that App Password. Double-check it and try again.'
+          : 'Could not connect to that mail server. Double-check host, port, SSL, and password.',
+    );
+  }
+
+  /// Verifies pasted Gmail + 16-letter App Password OR custom IMAP server credentials.
   Future<Map<String, dynamic>> verifyCredentials({
     required String address,
     required String appPassword,
+    String? host,
+    int? port,
+    bool? useSsl,
   }) async {
     final cleanAddr = address.trim();
-    final cleanPwd = appPassword.replaceAll(RegExp(r'\s+'), '');
-    if (cleanAddr.isEmpty || !cleanAddr.contains('@')) {
-      return {'ok': false, 'message': 'Enter a valid Gmail address.'};
+    final effectiveHost =
+        (host != null && host.trim().isNotEmpty) ? host.trim() : imapHost;
+    final effectivePort = port ?? ((useSsl ?? true) ? imapPort : 143);
+    final effectiveSsl = useSsl ?? true;
+    final isGmail = effectiveHost.toLowerCase() == imapHost;
+    final cleanPwd =
+        isGmail ? appPassword.replaceAll(RegExp(r'\s+'), '') : appPassword.trim();
+
+    if (cleanAddr.isEmpty || (isGmail && !cleanAddr.contains('@'))) {
+      return EmailVerifyResult(
+        ok: false,
+        kind: 'validation',
+        message: isGmail
+            ? 'Enter a valid Gmail address.'
+            : 'Enter your email username.',
+      ).toMap();
     }
-    if (cleanPwd.length < 16) {
-      return {
-        'ok': false,
-        'message': 'Enter your 16-letter Google App Password (spaces are fine).',
-      };
+    if (isGmail && cleanPwd.length < 16) {
+      return const EmailVerifyResult(
+        ok: false,
+        kind: 'validation',
+        message: 'Enter your 16-letter Google App Password (spaces are fine).',
+      ).toMap();
+    }
+    if (!isGmail && cleanPwd.isEmpty) {
+      return const EmailVerifyResult(
+        ok: false,
+        kind: 'validation',
+        message: 'Enter your email password.',
+      ).toMap();
+    }
+
+    if (_imapProbeOverride != null) {
+      try {
+        final count = await _imapProbeOverride!(
+          host: effectiveHost,
+          port: effectivePort,
+          useSsl: effectiveSsl,
+          username: cleanAddr,
+          password: cleanPwd,
+        );
+        return EmailVerifyResult(
+          ok: true,
+          kind: 'ok',
+          message: 'Email connected ($count messages in inbox).',
+        ).toMap();
+      } catch (e) {
+        return classifyImapError(e, isGmail: isGmail).toMap();
+      }
     }
 
     final client = ImapClient(isLogEnabled: false);
     try {
       await client
-          .connectToServer(imapHost, imapPort, isSecure: true)
+          .connectToServer(effectiveHost, effectivePort, isSecure: effectiveSsl)
           .timeout(const Duration(seconds: 12));
-      await client.login(cleanAddr, cleanPwd).timeout(const Duration(seconds: 10));
-      final inbox = await client.selectInbox().timeout(const Duration(seconds: 10));
-      return {
-        'ok': true,
-        'message': 'Gmail connected (${inbox.messagesExists} messages in inbox).',
-      };
+      await client
+          .login(cleanAddr, cleanPwd)
+          .timeout(const Duration(seconds: 10));
+      final inbox =
+          await client.selectInbox().timeout(const Duration(seconds: 10));
+      return EmailVerifyResult(
+        ok: true,
+        kind: 'ok',
+        message:
+            'Email connected (${inbox.messagesExists} messages in inbox).',
+      ).toMap();
     } catch (e) {
-      final low = e.toString().toLowerCase();
-      DiagnosticLogService.instance.log('Email', 'IMAP verify error: ${e.runtimeType}');
-      if (low.contains('auth') || low.contains('invalid') || low.contains('credentials')) {
-        return {
-          'ok': false,
-          'message':
-              'Wrong email or App Password. Create a 16-letter App Password in Google Security (not your normal Gmail login).',
-        };
-      }
-      if (low.contains('timeout') || low.contains('socket')) {
-        return {
-          'ok': false,
-          'message': 'Could not reach Gmail right now — check your internet connection.',
-        };
-      }
-      return {
-        'ok': false,
-        'message': 'Could not sign in with that App Password. Double-check it and try again.',
-      };
+      DiagnosticLogService.instance
+          .log('Email', 'IMAP verify error: ${e.runtimeType}');
+      return classifyImapError(e, isGmail: isGmail).toMap();
     } finally {
       try {
         await client.logout().timeout(const Duration(seconds: 2));

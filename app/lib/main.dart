@@ -80,6 +80,7 @@ void main() async {
     briefing: briefingService,
   );
   unawaited(agentService.discoverFastestModel());
+  unawaited(updaterService.silentAutoCheckOnStartup());
   if (secretStore.hasGoogleAuth) {
     unawaited(googleAuthService.restoreSessionSilently());
   }
@@ -138,6 +139,7 @@ void main() async {
       providers: [
         ChangeNotifierProvider.value(value: secretStore),
         ChangeNotifierProvider.value(value: updaterService),
+        Provider.value(value: agentService),
         Provider.value(value: dbService),
         Provider.value(value: googleAuthService),
         Provider.value(value: emailService),

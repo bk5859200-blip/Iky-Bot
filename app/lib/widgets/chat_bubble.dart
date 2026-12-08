@@ -13,12 +13,14 @@ import 'pressable.dart';
 class ChatBubble extends StatelessWidget {
   final ChatMessage message;
   final Function(String actionId, bool confirm)? onConfirmAction;
+  final void Function(String actionType)? onActionLink;
   final VoidCallback? onSpeak;
 
   const ChatBubble({
     super.key,
     required this.message,
     this.onConfirmAction,
+    this.onActionLink,
     this.onSpeak,
   });
 
@@ -124,6 +126,22 @@ class ChatBubble extends StatelessWidget {
                           ),
                         ),
                       ),
+                    if (!isUser &&
+                        message.actionType != null &&
+                        message.actionLabel != null &&
+                        onActionLink != null) ...[
+                      const SizedBox(height: 10),
+                      OutlinedButton.icon(
+                        onPressed: () => onActionLink!(message.actionType!),
+                        icon: Icon(
+                          message.actionType == 'open_ai_setup'
+                              ? Icons.key_rounded
+                              : Icons.mail_outline_rounded,
+                          size: 16,
+                        ),
+                        label: Text(message.actionLabel!),
+                      ),
+                    ],
                     const SizedBox(height: 6),
                     Row(
                       mainAxisSize: MainAxisSize.min,

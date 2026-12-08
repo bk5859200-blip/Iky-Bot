@@ -12,6 +12,7 @@ import 'email_service.dart';
 import 'local_db_service.dart';
 import 'local_notification_service.dart';
 import 'secret_store_service.dart';
+export 'secret_store_service.dart' show ApiKeyVerifyResult;
 import 'voice_service.dart';
 import 'web_search_service.dart';
 
@@ -21,6 +22,8 @@ class AgentResponse {
   final ActionConfirmation? confirmation;
   final bool tasksModified;
   final int? firstTokenMs;
+  final String? actionType;
+  final String? actionLabel;
 
   AgentResponse({
     required this.reply,
@@ -28,6 +31,8 @@ class AgentResponse {
     this.confirmation,
     this.tasksModified = false,
     this.firstTokenMs,
+    this.actionType,
+    this.actionLabel,
   });
 }
 
@@ -106,6 +111,167 @@ Rules:
 
   String? get discoveredModel => _discoveredModel;
 
+  /// Extracts the fastest supported Flash/Flash-Lite model from a ListModels JSON response.
+  static String? selectFastestFlashModel(Map<String, dynamic> decoded) {
+    final models = decoded['models'] as List<dynamic>? ?? [];
+    final available = <String>{};
+    for (final m in models) {
+      if (m is! Map) continue;
+      final methods =
+          (m['supportedGenerationMethods'] as List<dynamic>? ?? [])
+              .map((e) => e.toString())
+              .toList();
+      if (!methods.contains('generateContent')) continue;
+      final fullName = (m['name'] ?? '').toString();
+      final shortName = fullName.replaceFirst('models/', '').trim();
+      if (shortName.isEmpty) continue;
+      if (shortName.contains('-tts') || shortName.contains('-image')) continue;
+      available.add(shortName);
+    }
+
+    for (final preferred in modelPriority) {
+      if (available.contains(preferred)) return preferred;
+    }
+    final lite = available.where((m) => m.contains('flash-lite')).toList();
+    if (lite.isNotEmpty) return lite.first;
+    final flash = available.where((m) => m.contains('flash')).toList();
+    if (flash.isNotEmpty) return flash.first;
+    if (available.isNotEmpty) return available.first;
+    return null;
+  }
+
+  static bool isLikelyGeminiKeyFormat(String rawKey) {
+    final k = SecretStoreService.cleanSecretInput(rawKey);
+    return k.startsWith('AIza') || k.startsWith('AQ.');
+  }
+
+  /// Verifies a user-supplied Gemini API key via a minimal ListModels request
+  /// (key sent strictly in `x-goog-api-key` header, 10s timeout), caches the
+  /// fastest Flash model, and stores the key in encrypted storage on success.
+  Future<ApiKeyVerifyResult> verifyAndSaveApiKey(String rawKey) async {
+    final cleanKey = SecretStoreService.cleanSecretInput(rawKey);
+    if (cleanKey.isEmpty) {
+      return const ApiKeyVerifyResult(
+        ok: false,
+        kind: 'empty',
+        message: 'Paste your Google AI key first.',
+      );
+    }
+
+    final client = _httpClient ?? http.Client();
+    try {
+      final uri =
+          Uri.parse('https://generativelanguage.googleapis.com/v1beta/models');
+      final resp = await client
+          .get(
+            uri,
+            headers: {
+              'x-goog-api-key': cleanKey,
+              'X-Android-Package': androidPackageName,
+              'X-Android-Cert': releaseCertSha1,
+            },
+          )
+          .timeout(const Duration(seconds: 10));
+
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+        final picked =
+            selectFastestFlashModel(decoded) ?? SecretStoreService.defaultGeminiModel;
+        _discoveredModel = picked;
+        _lastWorkingModel = picked;
+        _discoveryAttempted = true;
+        await _secrets.saveGeminiApiKey(cleanKey);
+        await _secrets.saveDiscoveredGeminiModel(picked);
+        DiagnosticLogService.instance.log(
+          'Chat',
+          'Gemini key verified; selected model: $picked',
+        );
+        return ApiKeyVerifyResult(
+          ok: true,
+          kind: 'ok',
+          message: 'Connected',
+          model: picked,
+          statusCode: 200,
+        );
+      }
+
+      final bodyLow = resp.body.toLowerCase();
+      DiagnosticLogService.instance.log(
+        'Chat',
+        'Gemini verify failed with status ${resp.statusCode}',
+      );
+      if (resp.statusCode == 429) {
+        return const ApiKeyVerifyResult(
+          ok: false,
+          kind: 'quota',
+          statusCode: 429,
+          message:
+              'This key hit a quota or rate limit. Free keys have daily limits and reset automatically — wait a bit or try another key.',
+        );
+      }
+      if (resp.statusCode == 403 ||
+          bodyLow.contains('location') ||
+          bodyLow.contains('region') ||
+          bodyLow.contains('permission_denied')) {
+        return ApiKeyVerifyResult(
+          ok: false,
+          kind: 'permission',
+          statusCode: resp.statusCode,
+          message:
+              'This key does not have permission yet, or Gemini is not supported in your region.',
+        );
+      }
+      if (resp.statusCode == 400 ||
+          resp.statusCode == 401 ||
+          bodyLow.contains('api_key_invalid') ||
+          bodyLow.contains('invalid')) {
+        return ApiKeyVerifyResult(
+          ok: false,
+          kind: 'invalid',
+          statusCode: resp.statusCode,
+          message:
+              'That key did not work. Double-check you copied the whole key from Google AI Studio.',
+        );
+      }
+      return ApiKeyVerifyResult(
+        ok: false,
+        kind: 'other',
+        statusCode: resp.statusCode,
+        message: 'Could not verify right now. Please try again in a moment.',
+      );
+    } on TimeoutException {
+      return const ApiKeyVerifyResult(
+        ok: false,
+        kind: 'timeout',
+        message: 'Google took too long to respond. Check your connection and try again.',
+      );
+    } on SocketException {
+      return const ApiKeyVerifyResult(
+        ok: false,
+        kind: 'offline',
+        message: 'You appear to be offline. Connect to the internet and try again.',
+      );
+    } on http.ClientException {
+      return const ApiKeyVerifyResult(
+        ok: false,
+        kind: 'offline',
+        message: 'Could not reach Google. Check your internet connection and try again.',
+      );
+    } catch (e) {
+      DiagnosticLogService.instance.log(
+        'Chat',
+        'Gemini verify error: ${e.runtimeType}',
+      );
+      return const ApiKeyVerifyResult(
+        ok: false,
+        kind: 'other',
+        message: 'Could not verify that key right now. Please try again.',
+      );
+    } finally {
+      if (_httpClient == null) client.close();
+    }
+  }
+
   /// Calls Gemini ListModels ONCE per session (or on refresh) to pick the fastest
   /// available Flash/Flash-Lite model supported by the user's API key.
   Future<String?> discoverFastestModel({bool forceRefresh = false}) async {
@@ -113,7 +279,7 @@ Rules:
       return _discoveredModel;
     }
     _discoveryAttempted = true;
-    final key = _secrets.effectiveGeminiKey;
+    final key = await _secrets.readSecret(SecretKeyType.geminiApiKey);
     if (!_secrets.hasProxy && key.isEmpty) return null;
 
     final client = _httpClient ?? http.Client();
@@ -143,37 +309,8 @@ Rules:
       }
 
       final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
-      final models = decoded['models'] as List<dynamic>? ?? [];
-      final available = <String>{};
-      for (final m in models) {
-        if (m is! Map) continue;
-        final methods =
-            (m['supportedGenerationMethods'] as List<dynamic>? ?? [])
-                .map((e) => e.toString())
-                .toList();
-        if (!methods.contains('generateContent')) continue;
-        final fullName = (m['name'] ?? '').toString();
-        final shortName = fullName.replaceFirst('models/', '').trim();
-        if (shortName.isEmpty) continue;
-        if (shortName.contains('-tts') || shortName.contains('-image')) continue;
-        available.add(shortName);
-      }
-
-      String? picked;
-      for (final preferred in modelPriority) {
-        if (available.contains(preferred)) {
-          picked = preferred;
-          break;
-        }
-      }
-      picked ??= available.firstWhere(
-        (m) => m.contains('flash-lite'),
-        orElse: () => available.firstWhere(
-          (m) => m.contains('flash'),
-          orElse: () => '',
-        ),
-      );
-      if (picked.isNotEmpty) {
+      final picked = selectFastestFlashModel(decoded);
+      if (picked != null && picked.isNotEmpty) {
         _discoveredModel = picked;
         _lastWorkingModel = picked;
         await _secrets.saveDiscoveredGeminiModel(picked);
@@ -717,12 +854,14 @@ Rules:
         confirmation: instant.confirmation,
         tasksModified: instant.tasksModified,
         firstTokenMs: lastFirstTokenMs,
+        actionType: instant.actionType,
+        actionLabel: instant.actionLabel,
       ));
       return;
     }
 
-    final key = _secrets.effectiveGeminiKey;
-    if (!_secrets.hasGemini) {
+    final key = await _secrets.readSecret(SecretKeyType.geminiApiKey);
+    if (!_secrets.hasProxy && key.isEmpty) {
       final offlineTask = await _tryOfflineTaskParse(userMessage);
       if (offlineTask != null) {
         yield AgentStreamEvent.done(offlineTask);
@@ -732,7 +871,9 @@ Rules:
       final who = name.isNotEmpty ? ', $name' : '';
       yield AgentStreamEvent.done(AgentResponse(
         reply:
-            "My cloud connection isn't configured in this build yet$who — your local tasks and reminders still work anytime.",
+            "Your AI key isn't connected right now$who. Add your Google Gemini key to keep chatting — your local tasks and reminders still work anytime.",
+        actionType: 'open_ai_setup',
+        actionLabel: 'Fix AI Key',
       ));
       return;
     }
@@ -812,6 +953,7 @@ Rules:
       final replyBuffer = StringBuffer();
       int? ttftMs;
       bool modelFailed = false;
+      bool emailSetupNeeded = false;
 
       for (int step = 0; step < 4; step++) {
         bool allowThinkingCfg = _supportsThinkingConfig(model);
@@ -908,6 +1050,8 @@ Rules:
                   : null,
               tasksModified: tasksModified,
               firstTokenMs: ttftMs ?? totalSw.elapsedMilliseconds,
+              actionType: emailSetupNeeded ? 'open_email_setup' : null,
+              actionLabel: emailSetupNeeded ? 'Connect Email' : null,
             ));
             return;
           }
@@ -929,6 +1073,10 @@ Rules:
             pendingConfirmations,
             () => tasksModified = true,
           );
+          if (result['status'] == 'not_configured' &&
+              (fnName.contains('email') || fnName == 'draft_email')) {
+            emailSetupNeeded = true;
+          }
           final respPart = <String, dynamic>{
             'name': fnName,
             'response': {'result': result},
@@ -976,6 +1124,18 @@ Rules:
     final offlineTask = await _tryOfflineTaskParse(userMessage);
     if (offlineTask != null) {
       yield AgentStreamEvent.done(offlineTask);
+      return;
+    }
+
+    if (finalError?.kind == 'http_401' || finalError?.kind == 'http_403') {
+      final name = _safeUserName();
+      final who = name.isNotEmpty ? ', $name' : '';
+      yield AgentStreamEvent.done(AgentResponse(
+        reply:
+            "Your Google Gemini key is invalid or doesn't have permission right now$who. Update it to keep chatting.",
+        actionType: 'open_ai_setup',
+        actionLabel: 'Fix AI Key',
+      ));
       return;
     }
 
@@ -1210,6 +1370,19 @@ Rules:
       }
     }
 
+    if (!_email.isConfigured &&
+        RegExp(
+          r'\b(email|emails|inbox|unread|gmail|mail)\b',
+          caseSensitive: false,
+        ).hasMatch(low)) {
+      return AgentResponse(
+        reply:
+            "Email isn't connected yet. Connect it anytime to summarize unread mail, search your inbox, or draft and send replies.",
+        actionType: 'open_email_setup',
+        actionLabel: 'Connect Email',
+      );
+    }
+
     if (RegExp(
       r'^(?:list(?: my)? tasks|what are my tasks|what are my tasks or plans(?: today)?|my tasks|show(?: my)? tasks|my routines|what reminders do i have)\??$',
       caseSensitive: false,
@@ -1245,6 +1418,19 @@ Rules:
         ],
       ];
       return AgentResponse(reply: lines.join('\n'), toolCalls: ['list_tasks']);
+    }
+
+    if (!_email.isConfigured &&
+        RegExp(
+          r'\b(email|emails|inbox|unread|gmail|mail)\b',
+          caseSensitive: false,
+        ).hasMatch(low)) {
+      return AgentResponse(
+        reply:
+            "Email isn't connected yet. Connect it anytime to summarize unread mail, search your inbox, or draft and send replies.",
+        actionType: 'open_email_setup',
+        actionLabel: 'Connect Email',
+      );
     }
 
     if (RegExp(

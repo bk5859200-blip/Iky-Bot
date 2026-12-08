@@ -3,7 +3,9 @@ import 'package:provider/provider.dart';
 import '../providers/chat_provider.dart';
 import '../services/voice_service.dart';
 import '../theme/app_colors.dart';
+import '../widgets/api_key_setup_cards.dart';
 import '../widgets/chat_bubble.dart';
+import '../widgets/email_setup_card.dart';
 import '../widgets/iky_logo.dart';
 import '../widgets/pressable.dart';
 import '../widgets/typing_dots.dart';
@@ -28,6 +30,104 @@ class _ChatScreenState extends State<ChatScreen> {
     _textController.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  Future<void> _openAiSetupSheet(BuildContext context) async {
+    final pal = IkyPalette.of(context);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: pal.card,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          18,
+          20,
+          MediaQuery.of(ctx).viewInsets.bottom + 24,
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Connect your AI',
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                      color: pal.textPrimary,
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    icon: const Icon(Icons.close_rounded),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              AiKeySetupCard(
+                onVerified: () => Navigator.pop(ctx),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openEmailSetupSheet(BuildContext context) async {
+    final pal = IkyPalette.of(context);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: pal.card,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          18,
+          20,
+          MediaQuery.of(ctx).viewInsets.bottom + 24,
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Connect Email',
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                      color: pal.textPrimary,
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    icon: const Icon(Icons.close_rounded),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              EmailSetupCard(
+                onVerified: () => Navigator.pop(ctx),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   void _scrollToBottom() {
@@ -158,6 +258,13 @@ class _ChatScreenState extends State<ChatScreen> {
                         onConfirmAction: (actionId, confirm) {
                           chatProvider.resolveConfirmation(
                               message.id, actionId, confirm);
+                        },
+                        onActionLink: (actionType) {
+                          if (actionType == 'open_email_setup') {
+                            _openEmailSetupSheet(context);
+                          } else if (actionType == 'open_ai_setup') {
+                            _openAiSetupSheet(context);
+                          }
                         },
                         onSpeak: () {
                           if (voiceService.isSpeaking) {

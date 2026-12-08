@@ -52,6 +52,8 @@ class ChatMessage {
   final ActionConfirmation? confirmation;
   final List<String>? toolCalls;
   final bool isStreaming;
+  final String? actionType;
+  final String? actionLabel;
 
   ChatMessage({
     required this.id,
@@ -63,6 +65,8 @@ class ChatMessage {
     this.confirmation,
     this.toolCalls,
     this.isStreaming = false,
+    this.actionType,
+    this.actionLabel,
   });
 
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
@@ -82,6 +86,8 @@ class ChatMessage {
           ? List<String>.from(json['tool_calls'])
           : null,
       isStreaming: json['is_streaming'] ?? false,
+      actionType: json['action_type']?.toString(),
+      actionLabel: json['action_label']?.toString(),
     );
   }
 
@@ -96,6 +102,8 @@ class ChatMessage {
       'confirmation': confirmation?.toJson(),
       'tool_calls': toolCalls,
       'is_streaming': isStreaming,
+      if (actionType != null) 'action_type': actionType,
+      if (actionLabel != null) 'action_label': actionLabel,
     };
   }
 }

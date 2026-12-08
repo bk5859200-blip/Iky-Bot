@@ -7,6 +7,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'local_db_service.dart';
 import 'safe_logger.dart';
+import 'secret_store_service.dart';
 import 'voice_service.dart';
 
 const String ikyAlarmPrefsPrefix = 'iky_alarm_meta_';
@@ -525,5 +526,15 @@ class AlarmAudioService {
       await prefs.remove(ikyActiveTaskAlarmIdsKey);
       await prefs.remove(ikySafetyNetRemindersKey);
     } catch (_) {}
+  }
+
+  /// Reads an encrypted key via the shared async secure-storage accessor,
+  /// ensuring alarm/background isolates never rely on compile-time defines.
+  static Future<String> readKeyInAlarmIsolate(
+    SecretKeyType type, {
+    SecretStoreService? secrets,
+  }) async {
+    final store = secrets ?? SecretStoreService();
+    return store.readSecret(type);
   }
 }

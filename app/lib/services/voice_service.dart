@@ -92,6 +92,137 @@ class VoiceService extends ChangeNotifier {
   int? get lastHttpStatus => _lastHttpStatus;
   int? get lastAudioTimeMs => _lastAudioTimeMs;
   String? get unavailableMessage => _unavailableMessage;
+  bool get hasVoiceKey => _secrets.hasElevenLabs;
+
+  /// Verifies an ElevenLabs API key using a tiny low-bitrate TTS call
+  /// (`Hi`, Alice voice, `mp3_22050_32`, 10s timeout) and stores it in Keystore.
+  Future<ApiKeyVerifyResult> verifyAndSaveApiKey(String rawKey) async {
+    final cleanKey = SecretStoreService.cleanSecretInput(rawKey);
+    if (cleanKey.isEmpty) {
+      return const ApiKeyVerifyResult(
+        ok: false,
+        kind: 'empty',
+        message: 'Paste your ElevenLabs key first.',
+      );
+    }
+
+    final client = _httpClient ?? http.Client();
+    try {
+      final uri = Uri.parse(
+        'https://api.elevenlabs.io/v1/text-to-speech/$aliceVoiceId?output_format=mp3_22050_32',
+      );
+      final resp = await client
+          .post(
+            uri,
+            headers: {
+              'xi-api-key': cleanKey,
+              'Accept': 'audio/mpeg',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              'text': 'Hi',
+              'model_id': modelId,
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
+
+      _lastHttpStatus = resp.statusCode;
+      if (resp.statusCode == 200) {
+        await _secrets.saveElevenLabsApiKey(cleanKey);
+        _unavailableMessage = null;
+        DiagnosticLogService.instance.log(
+          'Voice',
+          'ElevenLabs key verified cleanly',
+        );
+        notifyListeners();
+        return const ApiKeyVerifyResult(
+          ok: true,
+          kind: 'ok',
+          statusCode: 200,
+          message: 'Voice connected',
+        );
+      }
+
+      DiagnosticLogService.instance.log(
+        'Voice',
+        'ElevenLabs key verify failed status=${resp.statusCode}',
+      );
+      if (resp.statusCode == 401) {
+        return const ApiKeyVerifyResult(
+          ok: false,
+          kind: 'invalid',
+          statusCode: 401,
+          message:
+              'Invalid key. Double-check you copied your ElevenLabs API key.',
+        );
+      }
+      if (resp.statusCode == 402) {
+        return const ApiKeyVerifyResult(
+          ok: false,
+          kind: 'payment',
+          statusCode: 402,
+          message:
+              'This ElevenLabs plan cannot run speech requests right now. Check your plan or credits.',
+        );
+      }
+      if (resp.statusCode == 403) {
+        return const ApiKeyVerifyResult(
+          ok: false,
+          kind: 'permission',
+          statusCode: 403,
+          message:
+              'This key is missing Text to Speech permission. Enable Text to Speech when creating it.',
+        );
+      }
+      if (resp.statusCode == 429) {
+        return const ApiKeyVerifyResult(
+          ok: false,
+          kind: 'quota',
+          statusCode: 429,
+          message:
+              'You reached your ElevenLabs character quota or rate limit for now.',
+        );
+      }
+      return ApiKeyVerifyResult(
+        ok: false,
+        kind: 'other',
+        statusCode: resp.statusCode,
+        message: 'Could not verify voice key right now. Please try again.',
+      );
+    } on TimeoutException {
+      return const ApiKeyVerifyResult(
+        ok: false,
+        kind: 'timeout',
+        message:
+            'ElevenLabs took too long to respond. Check your connection and try again.',
+      );
+    } on SocketException {
+      return const ApiKeyVerifyResult(
+        ok: false,
+        kind: 'offline',
+        message: 'You appear to be offline. Connect to the internet and try again.',
+      );
+    } on http.ClientException {
+      return const ApiKeyVerifyResult(
+        ok: false,
+        kind: 'offline',
+        message:
+            'Could not reach ElevenLabs. Check your internet connection and try again.',
+      );
+    } catch (e) {
+      DiagnosticLogService.instance.log(
+        'Voice',
+        'ElevenLabs key verify error: ${e.runtimeType}',
+      );
+      return const ApiKeyVerifyResult(
+        ok: false,
+        kind: 'other',
+        message: 'Could not verify voice key right now. Please try again.',
+      );
+    } finally {
+      if (_httpClient == null) client.close();
+    }
+  }
 
   VoiceService(
     this._secrets, {
@@ -298,7 +429,9 @@ class VoiceService extends ChangeNotifier {
 
   Future<String?> precacheAudio(String text) async {
     final cleaned = prepareForSpeech(text, maxChars: 240);
-    if (cleaned.isEmpty || !_secrets.hasElevenLabs) return null;
+    if (cleaned.isEmpty) return null;
+    final key = await _secrets.readSecret(SecretKeyType.elevenLabsApiKey);
+    if (!_secrets.hasProxy && key.isEmpty) return null;
     final res = await _synthesize(cleaned, _selectedVoiceId);
     return res.file?.path;
   }
@@ -327,7 +460,7 @@ class VoiceService extends ChangeNotifier {
     String sentence,
     String voiceId,
   ) async {
-    final key = _secrets.effectiveElevenKey;
+    final key = await _secrets.readSecret(SecretKeyType.elevenLabsApiKey);
     final useProxy = _secrets.hasProxy;
     if (!useProxy && key.isEmpty) {
       _lastHttpStatus = 0;
@@ -432,8 +565,18 @@ class VoiceService extends ChangeNotifier {
   }
 
   /// Pre-caches & speaks text sentence-by-sentence via ElevenLabs.
+  /// When no voice key is configured, returns quietly for text-only operation.
   Future<void> speak(String text, {bool isPreview = false}) async {
     if (!_readUpdatesAloud && !isPreview) return;
+    final key = await _secrets.readSecret(SecretKeyType.elevenLabsApiKey);
+    if (!_secrets.hasProxy && key.isEmpty) {
+      if (isPreview) {
+        _unavailableMessage = 'Add a voice key to hear Iky';
+        onVoiceUnavailable?.call('Add a voice key to hear Iky');
+        notifyListeners();
+      }
+      return;
+    }
     final cleaned = prepareForSpeech(text);
     if (cleaned.isEmpty) return;
 

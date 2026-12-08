@@ -99,6 +99,7 @@ class SettingsProvider extends ChangeNotifier {
   TimeOfDay get briefingTime => _briefingTime;
 
   bool get emailConnected => _secrets.hasGmail;
+  bool get hasGoogleClientId => _secrets.hasGoogleClientIdDefine;
   String get emailAddress => _secrets.activeEmailAddress;
   String get emailAuthMode => _secrets.emailAuthMode;
   bool get calendarConnected => _calendar.isConfigured;
@@ -313,16 +314,31 @@ class SettingsProvider extends ChangeNotifier {
 
   Future<Map<String, dynamic>> verifyAndLinkEmail(
     String address,
-    String appPassword,
-  ) async {
+    String appPassword, {
+    String? imapHost,
+    int? imapPort,
+    bool? imapUseSsl,
+    String? smtpHost,
+    int? smtpPort,
+  }) async {
     final res = await _email.verifyCredentials(
       address: address,
       appPassword: appPassword,
+      host: imapHost,
+      port: imapPort,
+      useSsl: imapUseSsl,
     );
     if (res['ok'] == true) {
       await _secrets.saveLinkedAccounts(
         gmailAddress: address.trim(),
-        gmailAppPassword: appPassword,
+        gmailAppPassword: imapHost == null || imapHost == EmailService.imapHost
+            ? appPassword
+            : appPassword.trim(),
+        imapHost: (imapHost ?? EmailService.imapHost).trim(),
+        imapPort: imapPort ?? ((imapUseSsl ?? true) ? 993 : 143),
+        imapUseSsl: imapUseSsl ?? true,
+        smtpHost: smtpHost?.trim() ?? '',
+        smtpPort: smtpPort ?? 587,
       );
     }
     notifyListeners();

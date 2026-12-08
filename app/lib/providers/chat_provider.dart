@@ -344,6 +344,8 @@ class ChatProvider extends ChangeNotifier {
         isUser: false,
         timestamp: DateTime.now(),
         confirmation: finalResponse?.confirmation,
+        actionType: finalResponse?.actionType,
+        actionLabel: finalResponse?.actionLabel,
       );
 
       if (botIndex == null) {
