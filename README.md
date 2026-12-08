@@ -10,7 +10,7 @@
 - **Natural Spoken Voice**: Curated ElevenLabs voices (**Alice**, **Lily**, **Sarah**) with sentence-level streaming playback, local disk caching, and automatic mute/low-volume detection.
 - **Standalone Reminders & Morning Briefings**: Exact Android alarms (`SCHEDULE_EXACT_ALARM`) + WorkManager safety-net recovery + reboot rescheduling, **`Done`** and **`Snooze 10 min`** notification actions, and automatic chat history logging.
 - **Email & Calendar Integrations**: Connect via **Google Sign-In** (Gmail & Google Calendar REST) or independently via **Gmail App Password** (IMAP/SMTP) and Android system calendar (`device_calendar`).
-- **Privacy & Security**: All conversations, tasks, and preferences stay local in SQLite (WAL mode) and Android Keystore; optional biometric/PIN App Lock; Light & Dark Material themes; 12-hour AM/PM and 24-hour time formats.
+- **Privacy & Security**: Encrypted SQLite storage via **SQLCipher** (`sqflite_sqlcipher` + Android Keystore key), Android Keystore-protected email credentials, `allowBackup="false"` and strict HTTPS (`usesCleartextTraffic="false"`), redacting `SafeLogger`, optional biometric/PIN App Lock with 30s background timeout, `FLAG_SECURE` recent-apps cover, **What Iky shares** sheet, **Delete all my data** wipe, and optional Cloudflare Worker key proxy (`proxy/`). Light & Dark Material themes; 12-hour AM/PM and 24-hour time formats.
 
 ---
 
@@ -33,7 +33,7 @@ Place UI screenshots under [docs/screenshots/](docs/screenshots/):
 | AI Engine | Gemini REST API (SSE streaming + function calling, startup `ListModels` discovery) |
 | Voice Output | ElevenLabs TTS REST (`eleven_turbo_v2_5`) + `audioplayers` |
 | Speech Input | `speech_to_text` |
-| Local Storage | `sqflite` (WAL mode + `task_audit_log`), `shared_preferences`, `flutter_secure_storage` |
+| Local Storage | `sqflite_sqlcipher` (AES-256 SQLCipher + WAL mode + `task_audit_log`), `shared_preferences`, `flutter_secure_storage` |
 | Background & Alarms | `android_alarm_manager_plus`, `flutter_local_notifications`, `workmanager` |
 | Email & Calendar | `google_sign_in` + Gmail/Calendar REST, `enough_mail` (IMAP/SMTP), `device_calendar` |
 
@@ -52,8 +52,9 @@ Iky-Bot/
       key.properties.example
   docs/                 # Setup, architecture, Google OAuth, release & troubleshooting guides
     screenshots/
-  scripts/              # Local build-config & signed release scripts
-  .github/              # GitHub Actions CI & issue/PR templates
+  scripts/              # Local build-config, proxy token & signed release scripts
+  proxy/                # Optional Cloudflare Worker API key proxy (zero vendor keys in APK)
+  .github/              # GitHub Actions CI, gitleaks & Dependabot configuration
 ```
 
 > **Note**: The legacy Python backend (`v1.x`) is archived on the `archive/backend-v1` branch and `archive/backend-v1-snapshot` tag and is no longer required or used on `main`.
@@ -85,7 +86,7 @@ See [docs/setup.md](docs/setup.md) for full details on Android SDK setup, releas
 Build and verify a signed `arm64-v8a` release APK named `IkyBot-<version>-arm64.apk`:
 
 ```powershell
-.\scripts\release.ps1 -Version 2.0.4 -SkipUpload
+.\scripts\release.ps1 -Version 2.0.5 -SkipUpload
 ```
 
 See [docs/release-process.md](docs/release-process.md) for release steps and manual GitHub Releases upload (`Releases -> Draft a new release -> attach APK -> Publish`).
@@ -94,6 +95,8 @@ See [docs/release-process.md](docs/release-process.md) for release steps and man
 
 ## Documentation
 
+- [Security Architecture](docs/security.md)
+- [Cloudflare Proxy Setup](docs/proxy-setup.md)
 - [Setup & Local Build](docs/setup.md)
 - [On-Device Architecture](docs/architecture.md)
 - [Google Sign-In & Calendar OAuth Setup](docs/google-setup.md)
