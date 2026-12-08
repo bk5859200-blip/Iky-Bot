@@ -50,9 +50,9 @@ Note the printed URL (for example, `https://iky-proxy.<your-subdomain>.workers.d
    .\scripts\make_env_json.ps1
    ```
    When both `PROXY_URL` and `PROXY_APP_TOKEN` are set, `make_env_json.ps1` automatically strips `GEMINI_API_KEY` and `ELEVENLABS_API_KEY` (`""`) so zero vendor keys are compiled into the APK.
-3. Build the signed release APK:
+3. Build a developer release APK:
    ```powershell
-   .\scripts\release.ps1 -Version 2.0.5 -SkipUpload
+   .\scripts\release.ps1 -Version 2.0.4 -BuildNumber 205 -Dev -SkipUpload
    ```
 
 ---

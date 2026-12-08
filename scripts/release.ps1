@@ -1,7 +1,9 @@
 ﻿param(
     [Parameter(Mandatory = $true)]
     [string]$Version,
+    [int]$BuildNumber = 0,
     [string]$Notes = "",
+    [switch]$Dev,
     [switch]$DryRun,
     [switch]$SkipCommit,
     [switch]$SkipPush,
@@ -16,29 +18,36 @@ $PubspecPath = Join-Path $AppDir "pubspec.yaml"
 $ChangelogPath = Join-Path $RootDir "CHANGELOG.md"
 $MakeEnvScript = Join-Path $PSScriptRoot "make_env_json.ps1"
 
-# 1. Normalize version (e.g. 2.0.4 or v2.0.4 -> 2.0.4, build 204)
+# 1. Normalize semantic version (e.g. 2.0.4 or v2.0.4) and preserve higher build number if already bumped
 $CleanVer = $Version.Trim().TrimStart("v", "V")
 $Parts = $CleanVer.Split(".")
 if ($Parts.Length -lt 3) {
     throw "Version must be semantic X.Y.Z (e.g. 2.0.4)"
 }
-$BuildNum = ([int]$Parts[0] * 100) + ([int]$Parts[1] * 10) + [int]$Parts[2]
-$FullPubspecVersion = "${CleanVer}+${BuildNum}"
-$TagName = "v$CleanVer"
-$VersionApkName = "IkyBot-$CleanVer-arm64.apk"
-$VersionApkPath = Join-Path $RootDir $VersionApkName
-$Today = (Get-Date).ToString("yyyy-MM-dd")
-
-Write-Host "==> Preparing Iky release $TagName ($FullPubspecVersion)"
-
-# 2. Bump version in app/pubspec.yaml cleanly
 $PubspecContent = Get-Content -Path $PubspecPath -Raw -Encoding UTF8
+$ComputedBuild = ([int]$Parts[0] * 100) + ([int]$Parts[1] * 10) + [int]$Parts[2]
+if ($BuildNumber -le 0) {
+    if ($PubspecContent -match "(?m)^version:\s*$([regex]::Escape($CleanVer))\+(\d+)\s*$") {
+        $ExistingBuild = [int]$Matches[1]
+        $BuildNumber = [Math]::Max($ComputedBuild, $ExistingBuild)
+    } else {
+        $BuildNumber = $ComputedBuild
+    }
+}
+$FullPubspecVersion = "${CleanVer}+${BuildNumber}"
+$TagName = "v$CleanVer"
+$Today = (Get-Date).ToString("yyyy-MM-dd")
+$ModeLabel = if ($Dev) { "DEV (local key defines)" } else { "PUBLIC (zero keys)" }
+
+Write-Host "==> Preparing Iky release $TagName ($FullPubspecVersion) [$ModeLabel]"
+
+# 2. Update version in app/pubspec.yaml
 $UpdatedPubspec = $PubspecContent -replace "(?m)^version:\s*.*$", "version: $FullPubspecVersion"
 if (-not $DryRun) {
     [System.IO.File]::WriteAllText($PubspecPath, $UpdatedPubspec, (New-Object System.Text.UTF8Encoding($false)))
 }
 
-# 3. Update CHANGELOG.md if this version heading does not already exist
+# 3. Ensure CHANGELOG.md has an entry for this version
 if ((Test-Path $ChangelogPath) -and (-not $DryRun)) {
     $ChContent = Get-Content -Path $ChangelogPath -Raw -Encoding UTF8
     if ($ChContent -notmatch [regex]::Escape("## [$CleanVer]")) {
@@ -53,15 +62,18 @@ if ((Test-Path $ChangelogPath) -and (-not $DryRun)) {
     }
 }
 
-# 4. Generate app/env.json from .env (falling back cleanly to env.example.json if absent)
-$RootEnv = Join-Path $RootDir ".env"
-$AppEnv = Join-Path $AppDir ".env"
-$AppEnvJson = Join-Path $AppDir "env.json"
-$ExampleEnvJson = Join-Path $AppDir "env.example.json"
-if ((Test-Path $RootEnv) -or (Test-Path $AppEnv)) {
-    & $MakeEnvScript
-} elseif (-not (Test-Path $AppEnvJson) -and (Test-Path $ExampleEnvJson)) {
-    Copy-Item -Path $ExampleEnvJson -Destination $AppEnvJson -Force
+# 4. Build configuration: PUBLIC mode builds with NO key defines; -Dev optionally reads env.json
+$DartDefineArgs = @()
+if ($Dev) {
+    $RootEnv = Join-Path $RootDir ".env"
+    $AppEnv = Join-Path $AppDir ".env"
+    $AppEnvJson = Join-Path $AppDir "env.json"
+    if ((Test-Path $RootEnv) -or (Test-Path $AppEnv)) {
+        & $MakeEnvScript
+    }
+    if (Test-Path $AppEnvJson) {
+        $DartDefineArgs += "--dart-define-from-file=env.json"
+    }
 }
 
 # 5. Run static analysis, unit/widget tests, and signed split-per-abi release build
@@ -76,39 +88,124 @@ try {
     flutter test --reporter expanded
     if ($LASTEXITCODE -ne 0) { throw "flutter test failed" }
 
-    $DartDefineArgs = @()
-    if (Test-Path $AppEnvJson) {
-        $DartDefineArgs += "--dart-define-from-file=env.json"
-    }
     flutter build apk --release --split-per-abi --obfuscate --split-debug-info=build/app/outputs/symbols @DartDefineArgs
     if ($LASTEXITCODE -ne 0) { throw "flutter build apk failed" }
 } finally {
     Pop-Location
 }
 
-$Arm64Apk = Join-Path $AppDir "build\app\outputs\flutter-apk\app-arm64-v8a-release.apk"
-if (-not (Test-Path $Arm64Apk)) {
-    throw "Expected arm64 release APK not found at $Arm64Apk"
+$Arm64Built = Join-Path $AppDir "build\app\outputs\flutter-apk\app-arm64-v8a-release.apk"
+$Armv7Built = Join-Path $AppDir "build\app\outputs\flutter-apk\app-armeabi-v7a-release.apk"
+if (-not (Test-Path $Arm64Built) -or -not (Test-Path $Armv7Built)) {
+    throw "Expected split-ABI release APKs not found under build\app\outputs\flutter-apk"
 }
 
-$ApkBytes = (Get-Item $Arm64Apk).Length
-if ($ApkBytes -gt 31457280) {
-    throw "APK exceeds 30 MB budget ($ApkBytes bytes)"
+$Arm64Bytes = (Get-Item $Arm64Built).Length
+if ($Arm64Bytes -gt 31457280) {
+    throw "arm64-v8a APK exceeds 30 MB budget ($Arm64Bytes bytes)"
 }
 
-# 6. Keep only one versioned APK in root: IkyBot-<version>-arm64.apk
-Get-ChildItem -Path $RootDir -Filter "*.apk" | Remove-Item -Force
-Copy-Item -Path $Arm64Apk -Destination $VersionApkPath -Force
-$Sha256 = (Get-FileHash -Path $VersionApkPath -Algorithm SHA256).Hash.ToUpperInvariant()
-$ApkMb = [Math]::Round($ApkBytes / 1MB, 2)
-Write-Host "==> Built $VersionApkName ($ApkMb MB) | SHA-256: $Sha256"
+if ($Dev) {
+    $DevDir = Join-Path $RootDir "dev-builds"
+    New-Item -ItemType Directory -Path $DevDir -Force | Out-Null
+    $DevArm64 = Join-Path $DevDir "IkyBot-$CleanVer-dev-arm64-v8a.apk"
+    $DevArmv7 = Join-Path $DevDir "IkyBot-$CleanVer-dev-armeabi-v7a.apk"
+    Copy-Item -Path $Arm64Built -Destination $DevArm64 -Force
+    Copy-Item -Path $Armv7Built -Destination $DevArmv7 -Force
+    $Arm64Mb = [Math]::Round($Arm64Bytes / 1MB, 2)
+    Write-Host "==> Built DEV APKs in dev-builds\: IkyBot-$CleanVer-dev-arm64-v8a.apk (${Arm64Mb} MB)"
+    Write-Host "==> Dev mode refuses commit/tag/push/upload."
+    exit 0
+}
+
+# 6. Write public release artifacts & SHA256SUMS.txt
+Get-ChildItem -Path $RootDir -Filter "IkyBot-*.apk" | Remove-Item -Force
+$Arm64Name = "IkyBot-$CleanVer-arm64-v8a.apk"
+$Armv7Name = "IkyBot-$CleanVer-armeabi-v7a.apk"
+$Arm64Out = Join-Path $RootDir $Arm64Name
+$Armv7Out = Join-Path $RootDir $Armv7Name
+$SumsOut = Join-Path $RootDir "SHA256SUMS.txt"
+
+Copy-Item -Path $Arm64Built -Destination $Arm64Out -Force
+Copy-Item -Path $Armv7Built -Destination $Armv7Out -Force
+
+# 7. Unzip and scan EVERY public APK binary & entry for secrets, emails, or personal data
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function Test-PublicApkClean {
+    param([string]$ApkPath)
+    $apkFile = Split-Path -Leaf $ApkPath
+    $hits = New-Object System.Collections.Generic.List[string]
+    $placeholders = @("you@gmail.com", "your.email@gmail.com", "example@gmail.com")
+    $rxAiza = [regex]'AIza[0-9A-Za-z_-]{30,}'
+    $rxAq = [regex]'AQ\.[0-9A-Za-z_-]{30,}'
+    $rxSk = [regex]'sk_[0-9A-Za-z]{24,}'
+    $rxGh = [regex]'(github_pat_[0-9A-Za-z_]{10,}|ghp_[0-9A-Za-z]{20,})'
+    $rxPriv = [regex]'-----BEGIN[^-]*PRIVATE KEY-----'
+    $rxGmail = [regex]'(?i)[A-Za-z0-9._%+-]+@gmail\.com'
+    $rxName = [regex]'(?i)bhargav[a]?'
+
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ApkPath)
+    try {
+        foreach ($entry in $zip.Entries) {
+            if ($entry.FullName -match '^META-INF/.*\.(RSA|DSA|EC)$') { continue }
+            $ms = New-Object System.IO.MemoryStream
+            $stream = $entry.Open()
+            try { $stream.CopyTo($ms) } finally { $stream.Dispose() }
+            $text = [System.Text.Encoding]::UTF8.GetString($ms.ToArray())
+            $ms.Dispose()
+
+            if ($rxAiza.IsMatch($text)) { $hits.Add("$($entry.FullName): AIza key pattern") }
+            if ($rxAq.IsMatch($text)) { $hits.Add("$($entry.FullName): AQ. key pattern") }
+            foreach ($m in $rxSk.Matches($text)) {
+                if ($m.Value -ne "sk_LocalInvocationIndex") {
+                    $hits.Add("$($entry.FullName): sk_ key pattern")
+                }
+            }
+            if ($rxGh.IsMatch($text)) { $hits.Add("$($entry.FullName): GitHub token pattern") }
+            if ($rxPriv.IsMatch($text)) { $hits.Add("$($entry.FullName): PEM private key header") }
+            foreach ($m in $rxGmail.Matches($text)) {
+                if ($placeholders -notcontains $m.Value.ToLowerInvariant()) {
+                    $hits.Add("$($entry.FullName): non-placeholder gmail address")
+                }
+            }
+            $scrubbed = $text -replace '(?i)com[./_]bhargava[./_]iky', ''
+            if ($rxName.IsMatch($scrubbed)) {
+                $hits.Add("$($entry.FullName): personal name outside package id")
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+
+    if ($hits.Count -gt 0) {
+        $detail = ($hits | Select-Object -Unique) -join "; "
+        throw "PUBLIC APK SECURITY SCAN FAILED for ${apkFile}: $detail"
+    }
+    $mb = [Math]::Round(((Get-Item $ApkPath).Length) / 1MB, 2)
+    Write-Host "==> APK scan PASSED ($apkFile, ${mb} MB): 0 secret/PII hits" -ForegroundColor Green
+}
+
+Test-PublicApkClean -ApkPath $Arm64Out
+Test-PublicApkClean -ApkPath $Armv7Out
+
+$ShaArm64 = (Get-FileHash -Path $Arm64Out -Algorithm SHA256).Hash.ToLowerInvariant()
+$ShaArmv7 = (Get-FileHash -Path $Armv7Out -Algorithm SHA256).Hash.ToLowerInvariant()
+$SumsContent = "$ShaArm64  $Arm64Name`n$ShaArmv7  $Armv7Name`n"
+[System.IO.File]::WriteAllText($SumsOut, $SumsContent, (New-Object System.Text.UTF8Encoding($false)))
+
+$Arm64Mb = [Math]::Round(((Get-Item $Arm64Out).Length) / 1MB, 2)
+$Armv7Mb = [Math]::Round(((Get-Item $Armv7Out).Length) / 1MB, 2)
+Write-Host "==> Public artifacts ready:"
+Write-Host "    $Arm64Name (${Arm64Mb} MB) SHA-256: $ShaArm64"
+Write-Host "    $Armv7Name (${Armv7Mb} MB) SHA-256: $ShaArmv7"
+Write-Host "    SHA256SUMS.txt written cleanly."
 
 if ($DryRun) {
     Write-Host "==> DryRun enabled: skipping git commit, tag, push, and optional upload"
     exit 0
 }
 
-# 7. Commit version/changelog changes, create release tag, and push
+# 8. Commit version/changelog changes, tag, and push (never force-push)
 if (-not $SkipCommit) {
     $Changed = git status --porcelain -- app/pubspec.yaml CHANGELOG.md
     if ($Changed) {
@@ -129,16 +226,15 @@ if (-not $SkipCommit) {
     }
 }
 
-# 8. Optional GitHub Release upload via gh CLI
+# 9. Optional GitHub Release upload via gh CLI
 if ($SkipUpload) {
-    Write-Host "==> -SkipUpload set. Upload $VersionApkName manually on GitHub: Releases -> Draft a new release -> attach APK -> Publish."
+    Write-Host "==> -SkipUpload set. Attach $Arm64Name, $Armv7Name, and SHA256SUMS.txt manually on GitHub Releases."
     exit 0
 }
 
 $GhCmd = Get-Command gh -ErrorAction SilentlyContinue
 if (-not $GhCmd) {
-    Write-Host "==> Optional: GitHub CLI (gh) not installed — skipping upload."
-    Write-Host "==> Upload $VersionApkName manually on GitHub: Releases -> Draft a new release -> attach $VersionApkName -> Publish."
+    Write-Host "==> GitHub CLI (gh) not installed — attach $Arm64Name, $Armv7Name, and SHA256SUMS.txt manually on GitHub Releases."
     exit 0
 }
 
@@ -146,9 +242,9 @@ $SummaryNotes = if ([string]::IsNullOrWhiteSpace($Notes)) { "Release $TagName" }
 $ReleaseBody = @"
 $SummaryNotes
 
-SHA-256: ``$Sha256``
-Size: ${ApkMb} MB (arm64-v8a)
+- ``$Arm64Name`` (${Arm64Mb} MB, SHA-256: ``$ShaArm64``)
+- ``$Armv7Name`` (${Armv7Mb} MB, SHA-256: ``$ShaArmv7``)
 "@
 
-$ReleaseUrl = gh release create $TagName "$VersionApkPath" --title "Iky $TagName" --notes $ReleaseBody
+$ReleaseUrl = gh release create $TagName "$Arm64Out" "$Armv7Out" "$SumsOut" --title "Iky $TagName" --notes $ReleaseBody
 Write-Host "==> Published release: $ReleaseUrl"

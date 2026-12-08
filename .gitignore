@@ -54,6 +54,8 @@ proxy/.wrangler/
 *.aab
 *.symbols
 *.map.json
+SHA256SUMS.txt
+dev-builds/
 
 # IDE & OS Junk
 .idea/

@@ -20,6 +20,7 @@ import subprocess, re, sys
 diff = subprocess.check_output(['git', 'diff', '--cached', '--unified=0', '--no-color'], text=True, errors='ignore')
 rules = [
     ('Gemini API key', re.compile(r'^\+.*AIza[0-9A-Za-z_-]{20,}')),
+    ('Gemini AQ key', re.compile(r'^\+.*AQ\.[0-9A-Za-z_-]{30,}')),
     ('ElevenLabs key', re.compile(r'^\+.*sk_[0-9A-Za-z]{24,}')),
     ('GitHub token', re.compile(r'^\+.*(github_pat_[0-9A-Za-z_]{12,}|ghp_[0-9A-Za-z]{20,})')),
     ('OAuth secret', re.compile(r'^\+.*GOCSPX-[0-9A-Za-z_-]{12,}')),

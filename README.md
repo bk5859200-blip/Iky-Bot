@@ -1,118 +1,107 @@
 # Iky — Personal AI Assistant for Android
 
-**Iky** is a standalone Android personal assistant built with Flutter and Dart. It runs entirely on your phone with zero Python or remote backend servers: conversational AI powered by Gemini REST (with streaming replies and function calling), calm ElevenLabs voice synthesis, on-device SQLite storage, Android Keystore-protected email credentials, exact spoken task reminders, morning briefings, and Google/local Calendar access.
+**Iky** is a standalone, privacy-first Android personal assistant built with Flutter and Dart. It runs entirely on your phone with zero Python or remote Iky backend: bring your own free Google Gemini API key (and optional ElevenLabs voice key and Gmail App Password) stored encrypted on your device.
+
+> **Personal project, no warranty.** All rights reserved.
 
 ---
 
 ## Features
 
-- **On-Device AI Assistant**: Streaming Gemini chat with multi-turn tool calling for tasks, reminders, emails, calendar agenda, preferences, and web search.
-- **Natural Spoken Voice**: Curated ElevenLabs voices (**Alice**, **Lily**, **Sarah**) with sentence-level streaming playback, local disk caching, and automatic mute/low-volume detection.
-- **Standalone Reminders & Morning Briefings**: Exact Android alarms (`SCHEDULE_EXACT_ALARM`) + WorkManager safety-net recovery + reboot rescheduling, **`Done`** and **`Snooze 10 min`** notification actions, and automatic chat history logging.
-- **Email & Calendar Integrations**: Connect via **Google Sign-In** (Gmail & Google Calendar REST) or independently via **Gmail App Password** (IMAP/SMTP) and Android system calendar (`device_calendar`).
-- **Privacy & Security**: Encrypted SQLite storage via **SQLCipher** (`sqflite_sqlcipher` + Android Keystore key), Android Keystore-protected email credentials, `allowBackup="false"` and strict HTTPS (`usesCleartextTraffic="false"`), redacting `SafeLogger`, optional biometric/PIN App Lock with 30s background timeout, `FLAG_SECURE` recent-apps cover, **What Iky shares** sheet, **Delete all my data** wipe, and optional Cloudflare Worker key proxy (`proxy/`). Light & Dark Material themes; 12-hour AM/PM and 24-hour time formats.
+- **Conversational AI on Your Terms**: Streaming Google Gemini replies with function calling for tasks, reminders, daily briefings, calendar agenda, email summaries, and web search using **your own API key** stored encrypted in Android Keystore.
+- **Natural Spoken Voice (Optional)**: Unlock ElevenLabs voices (**Alice**, **Lily**, **Sarah**) with your own optional ElevenLabs API key, or skip it to run completely in text-only mode with standard notification sounds.
+- **Standalone Reminders & Daily Briefings**: Exact Android alarms (`SCHEDULE_EXACT_ALARM`), WorkManager safety-net recovery, `Done` and `Snooze 10 min` notification actions, and local SQLCipher encryption (`AES-256`).
+- **Guided Email Setup (Optional)**: Works out-of-the-box with Gmail via guided 2-Step Verification + 16-letter App Password, **or** any custom IMAP/SMTP provider (**Other email provider**). Sending email always asks for explicit confirmation first.
+- **Calendar Access**: Reads events directly from your phone's synced Android calendar via native Calendar permission.
+- **On-Device Privacy Controls**: Encrypted SQLCipher database, Android Keystore key storage, `allowBackup="false"`, strict HTTPS, 30-second App Lock biometric/PIN timeout, `FLAG_SECURE` screen-capture protection (**Hide content in recent apps**), **What Iky shares** breakdown, and **Delete all my data** full wipe.
+- **Automatic Update Check**: Token-free check against GitHub Releases matching your phone's CPU architecture (`arm64-v8a` / `armeabi-v7a`).
 
 ---
 
-## Screenshots
+## Install on Android
 
-Place UI screenshots under [docs/screenshots/](docs/screenshots/):
-
-| Home | Chat | Tasks & Routines | Settings |
-| :---: | :---: | :---: | :---: |
-| *Coming soon (`docs/screenshots/home.png`)* | *Coming soon (`docs/screenshots/chat.png`)* | *Coming soon (`docs/screenshots/tasks.png`)* | *Coming soon (`docs/screenshots/settings.png`)* |
-
----
-
-## Tech Stack
-
-| Layer | Choice |
-| :--- | :--- |
-| Framework | Flutter & Dart (`app/`) |
-| State Management | `provider` |
-| AI Engine | Gemini REST API (SSE streaming + function calling, startup `ListModels` discovery) |
-| Voice Output | ElevenLabs TTS REST (`eleven_turbo_v2_5`) + `audioplayers` |
-| Speech Input | `speech_to_text` |
-| Local Storage | `sqflite_sqlcipher` (AES-256 SQLCipher + WAL mode + `task_audit_log`), `shared_preferences`, `flutter_secure_storage` |
-| Background & Alarms | `android_alarm_manager_plus`, `flutter_local_notifications`, `workmanager` |
-| Email & Calendar | `google_sign_in` + Gmail/Calendar REST, `enough_mail` (IMAP/SMTP), `device_calendar` |
+1. Open the **[Releases page](https://github.com/bk5859200-blip/Iky-Bot/releases/latest)** on your phone.
+2. Download the `.apk` for your phone:
+   - Most modern Android phones (2018+): pick **`IkyBot-<version>-arm64-v8a.apk`** (recommended).
+   - Older 32-bit Android phones: pick **`IkyBot-<version>-armeabi-v7a.apk`**.
+   - Optional: verify the SHA-256 hash against `SHA256SUMS.txt`.
+3. Open the downloaded `.apk` file from your Downloads or browser notification and tap **Install**. If Android prompts, enable **Allow from this source** for your browser.
 
 ---
 
-## Repository Layout
+## First-Run Setup
 
-```text
-Iky-Bot/
-  README.md
-  CHANGELOG.md
-  .gitignore / .gitattributes / .editorconfig
-  app/                  # Standalone Flutter Android project
-    env.example.json
-    android/
-      key.properties.example
-  docs/                 # Setup, architecture, Google OAuth, release & troubleshooting guides
-    screenshots/
-  scripts/              # Local build-config, proxy token & signed release scripts
-  proxy/                # Optional Cloudflare Worker API key proxy (zero vendor keys in APK)
-  .github/              # GitHub Actions CI, gitleaks & Dependabot configuration
-```
-
-> **Note**: The legacy Python backend (`v1.x`) is archived on the `archive/backend-v1` branch and `archive/backend-v1-snapshot` tag and is no longer required or used on `main`.
+1. **Name & Pronunciation (optional)**: Enter what Iky should call you and optionally how to pronounce it.
+2. **Connect your AI (required)**:
+   - Open [Google AI Studio](https://aistudio.google.com/apikey), sign in, tap **Create API key**, copy it, paste into Iky, and tap **Verify**.
+   - Free Google AI keys have daily quota limits that reset automatically. Your key stays in Android Keystore and requests go directly from your phone to Google.
+3. **Calendar (optional)**: Tap **Allow Calendar Access** to let Iky read today's synced phone events.
+4. **Email (optional)**:
+   - For Gmail: follow the 3-step guide in onboarding (**Turn on 2-Step Verification** → **Create an App Password** → paste your Gmail address + 16-letter code and tap **Verify**).
+   - For non-Gmail accounts: select **Other email provider** and enter your IMAP host, port, SSL setting, username, and password.
+5. **Voice (optional)**:
+   - Sign in at [ElevenLabs](https://elevenlabs.io) → Profile → API keys → create a key with **Text to Speech** permission, paste and **Verify** — or tap **Skip for now** for text-only mode.
+6. **Permissions & Done**: Grant Notifications, Exact Reminders, Microphone, and Unrestricted Battery if you want screen-off reminders.
 
 ---
 
-## Quick Start
+## Battery & Autostart Tips for Reliable Reminders
 
-1. **Copy environment template** in `app/`:
-   - Copy `app/env.example.json` to `app/env.json` (gitignored) and add your compile-time API keys, **or** place keys in a gitignored root `.env` and run `.\scripts\make_env_json.ps1`.
-2. **Fetch dependencies & run checks**:
-   ```powershell
-   cd app
-   flutter pub get
-   flutter analyze --no-fatal-infos
-   flutter test --reporter expanded
-   ```
-3. **Run on an Android phone or emulator**:
-   ```powershell
-   flutter run --dart-define-from-file=env.json
-   ```
+Some Android manufacturers aggressively freeze background apps when the screen turns off. To ensure spoken alarms and reminders fire on time:
 
-See [docs/setup.md](docs/setup.md) for full details on Android SDK setup, release signing (`app/android/key.properties.example`), and Google Cloud OAuth configuration ([docs/google-setup.md](docs/google-setup.md)).
+- **Xiaomi / MIUI / HyperOS**: Settings → Apps → Manage apps → Iky → turn ON **Autostart**; set **Battery saver** to **No restrictions**.
+- **Oppo / ColorOS & Realme UI**: Settings → Battery → App battery management → Iky → enable **Allow background activity** and **Allow auto launch**.
+- **Vivo / Funtouch OS**: Settings → Battery → High background power consumption → enable **Iky**; enable Autostart under **iManager → App manager → Autostart**.
+- **Samsung / One UI**: Settings → Apps → Iky → Battery → select **Unrestricted**; also check **Settings → Battery → Background usage limits** so Iky isn't placed in *Sleeping apps*.
+- **OnePlus / OxygenOS**: Settings → Battery → Battery optimization → find **Iky** → choose **Don't optimize**; also check **Allow background activity**.
 
 ---
 
-## Building & Releasing
+## How to Update
 
-Build and verify a signed `arm64-v8a` release APK named `IkyBot-<version>-arm64.apk`:
+- **Inside the app**: Open **Settings → About → Check for updates**. When a newer release exists on GitHub, tap **Download update** (Iky picks your phone's ABI automatically and opens the APK download in your browser), then install it when downloaded.
+- Iky keeps the same release signing certificate so newer releases install right over your existing data.
+
+---
+
+## Privacy Summary
+
+- **AI requests**: Your messages go directly from your phone to Google Gemini using your own API key.
+- **Voice replies (optional)**: Only reply text goes to ElevenLabs, and only if you added your own voice key.
+- **Email & calendar**: Read locally on your phone and sent to Gemini only when you explicitly ask about your inbox or schedule. Email bodies, senders, and subjects are never written to Iky's database.
+- **On-device encryption**: SQLite database encrypted with AES-256 (SQLCipher); API keys and email credentials encrypted inside Android Keystore.
+- **Zero telemetry**: No analytics, no ads, no crash trackers, and no Iky servers.
+
+---
+
+## Build from Source
+
+Prerequisites: Flutter SDK (`>= 3.x`), Android SDK, Java 17+.
 
 ```powershell
-.\scripts\release.ps1 -Version 2.0.5 -SkipUpload
+cd app
+flutter pub get
+flutter analyze --no-fatal-infos
+flutter test --reporter expanded
 ```
 
-See [docs/release-process.md](docs/release-process.md) for release steps and manual GitHub Releases upload (`Releases -> Draft a new release -> attach APK -> Publish`).
+Sign your own builds using a local gitignored `app/android/key.properties` (see [app/android/key.properties.example](app/android/key.properties.example)), then build split public APKs with zero bundled keys:
 
----
+```powershell
+.\scripts\release.ps1 -Version 2.0.4 -BuildNumber 205 -SkipUpload
+```
 
-## Documentation
-
-- [Security Architecture](docs/security.md)
-- [Cloudflare Proxy Setup](docs/proxy-setup.md)
-- [Setup & Local Build](docs/setup.md)
-- [On-Device Architecture](docs/architecture.md)
-- [Google Sign-In & Calendar OAuth Setup](docs/google-setup.md)
-- [Release Process](docs/release-process.md)
-- [Troubleshooting](docs/troubleshooting.md)
-- [Changelog](CHANGELOG.md)
+See [docs/](docs/setup.md) for architecture, release signing, and troubleshooting guides.
 
 ---
 
 ## FAQ
 
-**Does Iky need a backend server or Docker container?**  
-No. Since v2.0.0, all AI calls, voice synthesis, email/calendar sync, SQLite storage, and reminder scheduling run directly on your Android phone.
+**Does Iky cost anything?**  
+Iky itself is free and has no backend server. Google AI Studio offers a generous free Gemini API tier (with daily rate limits). ElevenLabs voice is optional.
 
-**Can I use Gmail without setting up a Google Cloud Console project?**  
-Yes. Tap **"Use an app password instead"** during onboarding or in **Settings → Connected Accounts** to connect Gmail over IMAP/SMTP directly.
+**Why did my phone say "Allow installs from this source"?**  
+Because Iky is distributed directly via GitHub Releases rather than the Google Play Store, Android asks once per browser to permit installing downloaded `.apk` files.
 
-**How do app updates work?**  
-Open **Settings → About → Check for updates** to launch the GitHub Releases page in your phone's browser (`releases/latest`), download the latest APK, and tap it to install. No GitHub tokens or background self-install permissions are bundled in the app.
+**How do I delete everything Iky stored?**  
+Go to **Settings → Privacy → Delete all my data**. This wipes the encrypted database, Android Keystore keys/credentials, cached audio, notifications, alarms, and preferences, and resets Iky to fresh onboarding.

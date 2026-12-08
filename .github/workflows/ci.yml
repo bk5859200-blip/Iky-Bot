@@ -39,9 +39,6 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Copy example environment config
-        run: cp env.example.json env.json
-
       - name: Install dependencies
         run: flutter pub get
 
