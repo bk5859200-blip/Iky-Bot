@@ -1,4 +1,4 @@
-﻿name: iky_bot
+name: iky_bot
 description: "Iky - Personal AI Assistant on Android."
 publish_to: 'none'
 version: 2.0.4+205
@@ -30,7 +30,7 @@ dependencies:
   speech_to_text: ^7.3.0
   flutter_animate: ^4.5.2
   flutter_markdown: ^0.7.6
-  local_auth: ^2.3.0
+  local_auth: ^3.0.2
   permission_handler: ^11.3.1
   quick_actions: ^1.1.0
   url_launcher: ^6.3.1
