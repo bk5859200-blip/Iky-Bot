@@ -896,5 +896,128 @@ void main() {
         findsOneWidget,
       );
     });
+
+    test('Direct mode sends X-Android-Package & X-Android-Cert headers on Gemini calls',
+        () async {
+      final seenHeaders = <Map<String, String>>[];
+      final client = MockClient((req) async {
+        seenHeaders.add(Map<String, String>.from(req.headers));
+        if (req.url.path.endsWith('/models')) {
+          return http.Response(
+            jsonEncode({
+              'models': [
+                {
+                  'name': 'models/gemini-3.1-flash-lite',
+                  'supportedGenerationMethods': ['generateContent'],
+                }
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response(
+          'data: ${jsonEncode({
+            'candidates': [
+              {
+                'content': {
+                  'parts': [
+                    {'text': 'Direct OK'}
+                  ]
+                }
+              }
+            ]
+          })}\n\ndata: [DONE]\n',
+          200,
+          headers: {'content-type': 'text/event-stream'},
+        );
+      });
+
+      final h = _TestHarness(httpClient: client);
+      h.secrets.setTestOverrides(geminiKey: 'TEST_GEMINI_DIRECT');
+      final res = await h.agent.processMessage(userMessage: 'Hello');
+      expect(res.reply, 'Direct OK');
+      expect(seenHeaders.length, greaterThanOrEqualTo(2));
+      for (final hdr in seenHeaders) {
+        expect(hdr['x-goog-api-key'], 'TEST_GEMINI_DIRECT');
+        expect(hdr['X-Android-Package'], 'com.bhargava.iky');
+        expect(
+          hdr['X-Android-Cert'],
+          '548E395509EC2D1AD68969038AEBE66DF53FFF5D',
+        );
+      }
+    });
+
+    test('Proxy mode calls PROXY_URL with Bearer token and requires no vendor keys',
+        () async {
+      final seenRequests = <http.BaseRequest>[];
+      final client = MockClient((req) async {
+        seenRequests.add(req);
+        if (req.url.path == '/gemini/models') {
+          expect(req.headers['Authorization'], 'Bearer test-proxy-tok');
+          expect(req.headers.containsKey('x-goog-api-key'), isFalse);
+          return http.Response(
+            jsonEncode({
+              'models': [
+                {
+                  'name': 'models/gemini-3.1-flash-lite',
+                  'supportedGenerationMethods': ['generateContent'],
+                }
+              ],
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/gemini') {
+          expect(req.headers['Authorization'], 'Bearer test-proxy-tok');
+          expect(req.headers.containsKey('x-goog-api-key'), isFalse);
+          return http.Response(
+            'data: ${jsonEncode({
+              'candidates': [
+                {
+                  'content': {
+                    'parts': [
+                      {'text': 'Proxy stream OK'}
+                    ]
+                  }
+                }
+              ]
+            })}\n\ndata: [DONE]\n',
+            200,
+            headers: {'content-type': 'text/event-stream'},
+          );
+        }
+        if (req.url.path == '/tts') {
+          expect(req.headers['Authorization'], 'Bearer test-proxy-tok');
+          expect(req.headers.containsKey('xi-api-key'), isFalse);
+          return http.Response.bytes(List<int>.filled(256, 7), 200);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final h = _TestHarness(httpClient: client);
+      h.secrets.setTestOverrides(
+        geminiKey: '',
+        elevenLabsKey: '',
+        proxyUrl: 'https://iky-proxy.example.workers.dev',
+        proxyToken: 'test-proxy-tok',
+      );
+      expect(h.secrets.hasProxy, isTrue);
+      expect(h.secrets.hasGemini, isTrue);
+      expect(h.secrets.hasElevenLabs, isTrue);
+
+      final chatRes = await h.agent.processMessage(userMessage: 'Hi');
+      expect(chatRes.reply, 'Proxy stream OK');
+
+      await h.voice.precacheAudio('Hello there');
+      expect(h.voice.lastHttpStatus, 200);
+      expect(
+        seenRequests.map((r) => r.url.toString()),
+        containsAll([
+          'https://iky-proxy.example.workers.dev/gemini/models',
+          'https://iky-proxy.example.workers.dev/gemini',
+          'https://iky-proxy.example.workers.dev/tts',
+        ]),
+      );
+    });
   });
 }

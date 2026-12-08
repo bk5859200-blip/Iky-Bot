@@ -40,6 +40,10 @@ class AgentStreamEvent {
 }
 
 class GeminiAgentService {
+  static const String androidPackageName = 'com.bhargava.iky';
+  static const String releaseCertSha1 =
+      '548E395509EC2D1AD68969038AEBE66DF53FFF5D';
+
   static const List<String> modelPriority = [
     'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
@@ -110,14 +114,25 @@ Rules:
     }
     _discoveryAttempted = true;
     final key = _secrets.effectiveGeminiKey;
-    if (key.isEmpty) return null;
+    if (!_secrets.hasProxy && key.isEmpty) return null;
 
     final client = _httpClient ?? http.Client();
     try {
-      final resp = await client.get(
-        Uri.parse('https://generativelanguage.googleapis.com/v1beta/models'),
-        headers: {'x-goog-api-key': key},
-      ).timeout(const Duration(seconds: 10));
+      final uri = _secrets.hasProxy
+          ? Uri.parse('${_secrets.proxyUrl}/gemini/models')
+          : Uri.parse('https://generativelanguage.googleapis.com/v1beta/models');
+      final headers = _secrets.hasProxy
+          ? <String, String>{
+              'Authorization': 'Bearer ${_secrets.proxyToken}',
+            }
+          : <String, String>{
+              'x-goog-api-key': key,
+              'X-Android-Package': androidPackageName,
+              'X-Android-Cert': releaseCertSha1,
+            };
+      final resp = await client
+          .get(uri, headers: headers)
+          .timeout(const Duration(seconds: 10));
 
       if (resp.statusCode != 200) {
         DiagnosticLogService.instance.log(
@@ -707,7 +722,7 @@ Rules:
     }
 
     final key = _secrets.effectiveGeminiKey;
-    if (key.isEmpty) {
+    if (!_secrets.hasGemini) {
       final offlineTask = await _tryOfflineTaskParse(userMessage);
       if (offlineTask != null) {
         yield AgentStreamEvent.done(offlineTask);
@@ -1029,17 +1044,33 @@ Rules:
     required String model,
     required Map<String, dynamic> payload,
   }) async* {
-    final uri = Uri.parse(
-      'https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse',
-    );
+    final useProxy = _secrets.hasProxy;
+    final uri = useProxy
+        ? Uri.parse('${_secrets.proxyUrl}/gemini')
+        : Uri.parse(
+            'https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse',
+          );
+    final reqHeaders = useProxy
+        ? <String, String>{
+            'Authorization': 'Bearer ${_secrets.proxyToken}',
+            'Content-Type': 'application/json',
+          }
+        : <String, String>{
+            'x-goog-api-key': apiKey,
+            'X-Android-Package': androidPackageName,
+            'X-Android-Cert': releaseCertSha1,
+            'Content-Type': 'application/json',
+          };
+    final reqBody = useProxy
+        ? jsonEncode({'model': model, 'stream': true, 'payload': payload})
+        : jsonEncode(payload);
     final client = _httpClient ?? http.Client();
     try {
       for (int attempt = 0; attempt < 2; attempt++) {
         try {
           final req = http.Request('POST', uri)
-            ..headers['x-goog-api-key'] = apiKey
-            ..headers['Content-Type'] = 'application/json'
-            ..body = jsonEncode(payload);
+            ..headers.addAll(reqHeaders)
+            ..body = reqBody;
 
           final streamed = await client.send(req).timeout(const Duration(seconds: 15));
           if (streamed.statusCode == 200) {

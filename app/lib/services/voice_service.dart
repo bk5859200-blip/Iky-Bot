@@ -298,7 +298,7 @@ class VoiceService extends ChangeNotifier {
 
   Future<String?> precacheAudio(String text) async {
     final cleaned = prepareForSpeech(text, maxChars: 240);
-    if (cleaned.isEmpty || _secrets.effectiveElevenKey.isEmpty) return null;
+    if (cleaned.isEmpty || !_secrets.hasElevenLabs) return null;
     final res = await _synthesize(cleaned, _selectedVoiceId);
     return res.file?.path;
   }
@@ -328,7 +328,8 @@ class VoiceService extends ChangeNotifier {
     String voiceId,
   ) async {
     final key = _secrets.effectiveElevenKey;
-    if (key.isEmpty) {
+    final useProxy = _secrets.hasProxy;
+    if (!useProxy && key.isEmpty) {
       _lastHttpStatus = 0;
       return (file: null, statusCode: 0);
     }
@@ -355,18 +356,36 @@ class VoiceService extends ChangeNotifier {
     int statusCode = 0;
     final client = _httpClient ?? http.Client();
     try {
-      final uri = Uri.parse(
-        'https://api.elevenlabs.io/v1/text-to-speech/$voiceId?output_format=$outputFormat',
-      );
-      final resp = await client
-          .post(
-            uri,
-            headers: {
+      final uri = useProxy
+          ? Uri.parse('${_secrets.proxyUrl}/tts')
+          : Uri.parse(
+              'https://api.elevenlabs.io/v1/text-to-speech/$voiceId?output_format=$outputFormat',
+            );
+      final headers = useProxy
+          ? <String, String>{
+              'Authorization': 'Bearer ${_secrets.proxyToken}',
+              'Accept': 'audio/mpeg',
+              'Content-Type': 'application/json',
+            }
+          : <String, String>{
               'xi-api-key': key,
               'Accept': 'audio/mpeg',
               'Content-Type': 'application/json',
-            },
-            body: jsonEncode({
+            };
+      final body = useProxy
+          ? jsonEncode({
+              'voiceId': voiceId,
+              'text': sentence,
+              'model_id': modelId,
+              'output_format': outputFormat,
+              'voice_settings': {
+                'stability': 0.45,
+                'similarity_boost': 0.80,
+                'style': 0.12,
+                'use_speaker_boost': true,
+              },
+            })
+          : jsonEncode({
               'text': sentence,
               'model_id': modelId,
               'voice_settings': {
@@ -375,8 +394,9 @@ class VoiceService extends ChangeNotifier {
                 'style': 0.12,
                 'use_speaker_boost': true,
               },
-            }),
-          )
+            });
+      final resp = await client
+          .post(uri, headers: headers, body: body)
           .timeout(const Duration(seconds: 14));
 
       statusCode = resp.statusCode;

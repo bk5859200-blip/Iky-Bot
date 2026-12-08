@@ -1,6 +1,7 @@
 param(
     [string]$EnvPath = "",
-    [string]$OutPath = (Join-Path (Split-Path -Parent $PSScriptRoot) "app\env.json")
+    [string]$OutPath = (Join-Path (Split-Path -Parent $PSScriptRoot) "app\env.json"),
+    [switch]$ProxyOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,6 +24,8 @@ $keys = @(
     "GEMINI_API_KEY",
     "GEMINI_MODEL",
     "ELEVENLABS_API_KEY",
+    "PROXY_URL",
+    "PROXY_APP_TOKEN",
     "GMAIL_ADDRESS",
     "GMAIL_APP_PASSWORD",
     "CALENDAR_ICAL_URL",
@@ -53,6 +56,14 @@ if (-not [string]::IsNullOrWhiteSpace($EnvPath) -and (Test-Path $EnvPath)) {
     }
 }
 
+# When proxy mode is active (PROXY_URL + PROXY_APP_TOKEN configured, or -ProxyOnly),
+# strip vendor API keys so zero vendor secrets get compiled into the APK.
+$hasProxy = (-not [string]::IsNullOrWhiteSpace($map["PROXY_URL"])) -and (-not [string]::IsNullOrWhiteSpace($map["PROXY_APP_TOKEN"]))
+if ($ProxyOnly -or $hasProxy) {
+    $map["GEMINI_API_KEY"] = ""
+    $map["ELEVENLABS_API_KEY"] = ""
+}
+
 if ([string]::IsNullOrWhiteSpace($map["GEMINI_MODEL"])) {
     $map["GEMINI_MODEL"] = "gemini-3.1-flash-lite"
 }
@@ -64,4 +75,5 @@ if (-not (Test-Path $outDir)) {
 }
 [System.IO.File]::WriteAllText($OutPath, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
-Write-Host "Generated $OutPath with $($map.Keys.Count) keys (values kept private)." -ForegroundColor Green
+$modeLabel = if ($ProxyOnly -or $hasProxy) { "proxy mode (vendor keys stripped)" } else { "direct mode" }
+Write-Host "Generated $OutPath with $($map.Keys.Count) keys [$modeLabel] (values kept private)." -ForegroundColor Green
