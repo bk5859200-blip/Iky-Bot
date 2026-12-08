@@ -28,6 +28,7 @@ import 'package:iky_bot/services/gemini_agent_service.dart';
 import 'package:iky_bot/services/google_auth_service.dart';
 import 'package:iky_bot/services/local_db_service.dart';
 import 'package:iky_bot/services/local_notification_service.dart';
+import 'package:iky_bot/services/safe_logger.dart';
 import 'package:iky_bot/services/secret_store_service.dart';
 import 'package:iky_bot/services/voice_service.dart';
 import 'package:iky_bot/theme/app_theme.dart';
@@ -79,7 +80,7 @@ class _TestHarness {
     notifications = LocalNotificationService(skipPlatformInit: true);
     updater = AppUpdaterService(
       skipPlatformInit: true,
-      versionOverride: '2.0.4',
+      versionOverride: '2.0.5',
       launchUrlOverride: launchUrlOverride,
     );
     agent = GeminiAgentService(
@@ -459,7 +460,7 @@ void main() {
 
       await tester.drag(find.byType(ListView), const Offset(0, -1400));
       await tester.pumpAndSettle();
-      expect(find.text('Version 2.0.4'), findsOneWidget);
+      expect(find.text('Version 2.0.5'), findsOneWidget);
       expect(
         find.text(
           'Download the newest IkyBot APK there, then tap it to install.',
@@ -470,10 +471,11 @@ void main() {
       expect(find.text('Diagnostic & Task Audit'), findsNothing);
 
       for (int i = 0; i < 7; i++) {
-        await tester.tap(find.text('Version 2.0.4'));
+        await tester.tap(find.text('Version 2.0.5'));
       }
       await tester.pumpAndSettle();
       expect(find.text('Diagnostic & Task Audit'), findsOneWidget);
+      expect(find.text('Clear log'), findsOneWidget);
       expect(find.text('Task History'), findsOneWidget);
     });
 
@@ -803,6 +805,96 @@ void main() {
       await tester.pumpWidget(h.wrap(const SettingsScreen(), textScale: 1.35));
       await tester.pump(const Duration(milliseconds: 450));
       expect(find.text('Settings'), findsOneWidget);
+    });
+  });
+
+  group('v2.0.5 Security Hardening', () {
+    test('SafeLogger redacts API keys, tokens, passwords, and emails cleanly', () {
+      const fakeGemini = 'AIzaSyFakeTest' '1234567890GhIjKlMnOpQrStUv';
+      const fakeEleven = 'sk_1234567890abcdef' '1234567890abcdef';
+      const sample =
+          'key=$fakeGemini '
+          'tts=$fakeEleven '
+          'auth=Bearer ya29.testtokenvalue1234 '
+          'mail=user.test@gmail.com password=supersecret';
+      final redacted = SafeLogger.redact(sample);
+      expect(redacted.contains('AIza'), isFalse);
+      expect(redacted.contains('sk_1234'), isFalse);
+      expect(redacted.contains('ya29.'), isFalse);
+      expect(redacted.contains('user.test@gmail.com'), isFalse);
+      expect(redacted.contains('supersecret'), isFalse);
+      expect(redacted, contains('[REDACTED_KEY]'));
+      expect(redacted, contains('[REDACTED_TOKEN]'));
+      expect(redacted, contains('[REDACTED_EMAIL]'));
+    });
+
+    test('App Lock locks only after 30s in background and Delete all my data resets state',
+        () async {
+      final h = _TestHarness();
+      await h.settings.completeOnboarding(name: 'Sakuta');
+      await h.settings.toggleAppLock(true);
+      expect(h.settings.hideRecentsPreview, isTrue);
+
+      final t0 = DateTime(2026, 12, 8, 12, 0, 0);
+      h.settings.markAppBackgrounded(nowOverride: t0);
+      h.settings.onAppResumed(nowOverride: t0.add(const Duration(seconds: 15)));
+      expect(h.settings.isAppLocked, isFalse);
+
+      h.settings.markAppBackgrounded(nowOverride: t0);
+      h.settings.onAppResumed(nowOverride: t0.add(const Duration(seconds: 31)));
+      expect(h.settings.isAppLocked, isTrue);
+
+      await h.db.createTask(
+        title: 'Water plants',
+        description: 'Daily',
+        triggerType: 'time',
+        scheduleType: 'daily',
+      );
+      await h.db.markEmailProcessed('msg_1', sender: 'a@b.com', subject: 'Hi');
+      expect(await h.db.isEmailProcessed('msg_1'), isTrue);
+
+      await h.settings.deleteAllUserData(onAfterReset: h.chat.resetAfterDataWipe);
+      expect(h.settings.onboardingDone, isFalse);
+      expect(h.settings.userName, isEmpty);
+      expect(h.settings.appLockEnabled, isFalse);
+      expect(h.settings.hideRecentsPreview, isFalse);
+      expect(await h.db.listTasks(), isEmpty);
+      expect(await h.db.isEmailProcessed('msg_1'), isFalse);
+    });
+
+    testWidgets('Settings Privacy shows Hide Recents, What Iky shares, and Delete all my data',
+        (tester) async {
+      final h = _TestHarness();
+      await tester.pumpWidget(h.wrap(const SettingsScreen()));
+      await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.text('Delete all my data'),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Hide content in recent apps'), findsOneWidget);
+      expect(find.text('What Iky shares'), findsOneWidget);
+      expect(find.text('Delete all my data'), findsOneWidget);
+
+      await tester.ensureVisible(find.text('What Iky shares'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('What Iky shares'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text(
+          'Message text goes to Google Gemini for answers and assistant actions.',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text(
+          'Nothing else leaves the phone — no analytics, no tracking, and no ads.',
+        ),
+        findsOneWidget,
+      );
     });
   });
 }

@@ -571,4 +571,14 @@ class LocalNotificationService extends ChangeNotifier {
         return DateTime.monday;
     }
   }
+
+  Future<void> cancelAllNotifications() async {
+    await AlarmAudioService.cancelAllScheduledAlarms();
+    if (_skipPlatformInit || kIsWeb || _plugin == null) return;
+    try {
+      await _plugin!.cancelAll();
+      _scheduledCount = 0;
+      notifyListeners();
+    } catch (_) {}
+  }
 }

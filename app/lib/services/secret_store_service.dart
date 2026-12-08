@@ -1,14 +1,19 @@
+import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'safe_logger.dart';
 
-/// Holds compile-time AI/Voice keys (never shown or edited in UI) and
-/// encrypted user-linked email/Google/fallback credentials via Android Keystore.
+/// Holds compile-time AI/Voice/Proxy config (never shown or edited in UI) and
+/// encrypted user-linked credentials & database key via Android Keystore.
 class SecretStoreService extends ChangeNotifier {
   static const String _buildGeminiKey = String.fromEnvironment('GEMINI_API_KEY');
   static const String _buildGeminiModel = String.fromEnvironment('GEMINI_MODEL');
   static const String _buildElevenLabsKey =
       String.fromEnvironment('ELEVENLABS_API_KEY');
+  static const String _buildProxyUrl = String.fromEnvironment('PROXY_URL');
+  static const String _buildProxyToken =
+      String.fromEnvironment('PROXY_APP_TOKEN');
   static const String _buildGmailAddress =
       String.fromEnvironment('GMAIL_ADDRESS');
   static const String _buildGmailAppPassword =
@@ -24,6 +29,7 @@ class SecretStoreService extends ChangeNotifier {
   static const String kGoogleEmail = 'iky_secret_google_email';
   static const String kGoogleAccessToken = 'iky_secret_google_access_token';
   static const String kDiscoveredGeminiModel = 'iky_discovered_gemini_model';
+  static const String kDbEncryptionKey = 'iky_secret_db_key_v1';
   static const String _prefGoogleEmailBackup = 'iky_connected_google_email';
   static const String _prefAppPasswordEmailBackup = 'iky_connected_app_email';
 
@@ -83,8 +89,20 @@ class SecretStoreService extends ChangeNotifier {
   String get googleEmail => _getSecure(kGoogleEmail, '');
   String get googleAccessToken => _getSecure(kGoogleAccessToken, '');
 
-  bool get hasGemini => geminiApiKey.isNotEmpty;
-  bool get hasElevenLabs => elevenlabsApiKey.isNotEmpty;
+  String get proxyUrl {
+    final raw = (_testProxyUrlOverride ?? _buildProxyUrl).trim();
+    return raw.endsWith('/') ? raw.substring(0, raw.length - 1) : raw;
+  }
+
+  String get proxyToken => (_testProxyTokenOverride ?? _buildProxyToken).trim();
+
+  bool get hasProxy {
+    final u = proxyUrl.toLowerCase();
+    return u.startsWith('https://') && proxyToken.isNotEmpty;
+  }
+
+  bool get hasGemini => hasProxy || effectiveGeminiKey.isNotEmpty;
+  bool get hasElevenLabs => hasProxy || effectiveElevenKey.isNotEmpty;
   bool get hasGoogleAuth => googleEmail.isNotEmpty;
   bool get hasGoogleToken =>
       googleEmail.isNotEmpty && googleAccessToken.isNotEmpty;
@@ -112,6 +130,7 @@ class SecretStoreService extends ChangeNotifier {
         kGoogleEmail,
         kGoogleAccessToken,
         kDiscoveredGeminiModel,
+        kDbEncryptionKey,
       ];
       for (final k in keys) {
         final v = await _storage!.read(key: k);
@@ -120,7 +139,7 @@ class SecretStoreService extends ChangeNotifier {
         }
       }
     } catch (e) {
-      debugPrint('SecretStoreService init warning: ${e.runtimeType}');
+      SafeLogger.warn('SecretStore', 'init warning: ${e.runtimeType}');
     }
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -142,15 +161,44 @@ class SecretStoreService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Test-only helper to inject temporary keys in memory during unit tests.
+  /// Returns the random SQLCipher key from Android Keystore, generating once if absent.
+  Future<String> getOrCreateDatabaseKey() async {
+    final existing = (_cache[kDbEncryptionKey] ?? '').trim();
+    if (existing.isNotEmpty) return existing;
+
+    if (_storage != null) {
+      try {
+        final stored = await _storage!.read(key: kDbEncryptionKey);
+        if (stored != null && stored.trim().isNotEmpty) {
+          _cache[kDbEncryptionKey] = stored.trim();
+          return stored.trim();
+        }
+      } catch (_) {}
+    }
+
+    final rng = Random.secure();
+    final bytes = List<int>.generate(32, (_) => rng.nextInt(256));
+    final generated =
+        bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    await _writeKey(kDbEncryptionKey, generated);
+    return generated;
+  }
+
+  /// Test-only helper to inject temporary config/keys in memory during tests.
   String? _testGeminiOverride;
   String? _testElevenOverride;
+  String? _testProxyUrlOverride;
+  String? _testProxyTokenOverride;
   void setTestOverrides({
     String? geminiKey,
     String? elevenLabsKey,
+    String? proxyUrl,
+    String? proxyToken,
   }) {
     _testGeminiOverride = geminiKey;
     _testElevenOverride = elevenLabsKey;
+    _testProxyUrlOverride = proxyUrl;
+    _testProxyTokenOverride = proxyToken;
   }
 
   String get effectiveGeminiKey => _testGeminiOverride ?? geminiApiKey;
@@ -232,5 +280,21 @@ class SecretStoreService extends ChangeNotifier {
   Future<void> clearGmail() async {
     await clearGoogleAccount();
     await saveLinkedAccounts(gmailAddress: '', gmailAppPassword: '');
+  }
+
+  /// Removes every secret stored in Android Keystore and linked email backups.
+  Future<void> clearAllSecrets() async {
+    _cache.clear();
+    if (_storage != null) {
+      try {
+        await _storage!.deleteAll();
+      } catch (_) {}
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove(_prefGoogleEmailBackup);
+        await prefs.remove(_prefAppPasswordEmailBackup);
+      } catch (_) {}
+    }
+    notifyListeners();
   }
 }

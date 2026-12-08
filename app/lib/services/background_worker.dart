@@ -5,6 +5,7 @@ import 'email_service.dart';
 import 'google_auth_service.dart';
 import 'local_db_service.dart';
 import 'local_notification_service.dart';
+import 'safe_logger.dart';
 import 'secret_store_service.dart';
 
 const String ikyEmailPollUniqueName = 'iky_periodic_email_poll';
@@ -49,11 +50,7 @@ void ikyCallbackDispatcher() {
           if (msgId.isEmpty || await db.isEmailProcessed(msgId)) {
             continue;
           }
-          await db.markEmailProcessed(
-            msgId,
-            sender: (email['sender'] ?? '').toString(),
-            subject: (email['subject'] ?? '').toString(),
-          );
+          await db.markEmailProcessed(msgId);
           final sender = (email['sender'] ?? 'New sender').toString();
           final subject = (email['subject'] ?? 'New unread email').toString();
           for (final task in emailTasks) {
@@ -71,7 +68,7 @@ void ikyCallbackDispatcher() {
         }
       }
     } catch (e) {
-      debugPrint('BackgroundWorker error: ${e.runtimeType}');
+      SafeLogger.warn('BackgroundWorker', 'error: ${e.runtimeType}');
     }
     return Future.value(true);
   });
@@ -91,7 +88,14 @@ class BackgroundWorkerService {
         existingWorkPolicy: ExistingPeriodicWorkPolicy.keep,
       );
     } catch (e) {
-      debugPrint('Workmanager init skipped: ${e.runtimeType}');
+      SafeLogger.warn('Workmanager', 'init skipped: ${e.runtimeType}');
     }
+  }
+
+  static Future<void> cancelAll() async {
+    if (kIsWeb) return;
+    try {
+      await Workmanager().cancelAll();
+    } catch (_) {}
   }
 }

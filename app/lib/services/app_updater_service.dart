@@ -10,8 +10,8 @@ class AppUpdaterService extends ChangeNotifier {
   final String? _versionOverride;
   final Future<bool> Function(Uri uri)? _launchUrlOverride;
 
-  String _currentVersion = '2.0.4';
-  String _buildNumber = '204';
+  String _currentVersion = '2.0.5';
+  String _buildNumber = '205';
 
   AppUpdaterService({
     bool skipPlatformInit = false,

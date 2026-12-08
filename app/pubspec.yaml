@@ -1,7 +1,7 @@
 ﻿name: iky_bot
 description: "Iky - Personal AI Assistant on Android."
 publish_to: 'none'
-version: 2.0.4+204
+version: 2.0.5+205
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
@@ -15,6 +15,7 @@ dependencies:
   uuid: ^4.5.1
   crypto: ^3.0.6
   sqflite: ^2.4.1
+  sqflite_sqlcipher: ^3.4.0
   path: ^1.9.0
   path_provider: ^2.1.5
   shared_preferences: ^2.3.3

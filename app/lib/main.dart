@@ -40,7 +40,7 @@ void main() async {
   final updaterService = AppUpdaterService();
   await updaterService.initialize();
 
-  final dbService = LocalDbService();
+  final dbService = LocalDbService(secrets: secretStore);
   await dbService.initialize();
 
   final googleAuthService = GoogleAuthService(secretStore);
@@ -154,8 +154,46 @@ void main() async {
   );
 }
 
-class IkyBotApp extends StatelessWidget {
+class IkyBotApp extends StatefulWidget {
   const IkyBotApp({super.key});
+
+  @override
+  State<IkyBotApp> createState() => _IkyBotAppState();
+}
+
+class _IkyBotAppState extends State<IkyBotApp> with WidgetsBindingObserver {
+  bool _obscureInBackground = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!mounted) return;
+    final settings = context.read<SettingsProvider>();
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      settings.markAppBackgrounded();
+      if (settings.hideRecentsPreview && !_obscureInBackground) {
+        setState(() => _obscureInBackground = true);
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      if (_obscureInBackground) {
+        setState(() => _obscureInBackground = false);
+      }
+      settings.onAppResumed();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -171,7 +209,7 @@ class IkyBotApp extends StatelessWidget {
       themeAnimationDuration: const Duration(milliseconds: 280),
       themeAnimationCurve: Curves.easeInOutCubic,
       builder: (context, child) {
-        return LayoutBuilder(
+        final content = LayoutBuilder(
           builder: (context, constraints) {
             if (constraints.maxWidth > 460) {
               return Container(
@@ -200,6 +238,21 @@ class IkyBotApp extends StatelessWidget {
             return child ?? const SizedBox.shrink();
           },
         );
+        if (_obscureInBackground && settings.hideRecentsPreview) {
+          final pal = IkyPalette.of(context);
+          return Stack(
+            children: [
+              content,
+              Positioned.fill(
+                child: ColoredBox(
+                  color: pal.bg,
+                  child: const Center(child: IkyLogo(size: 84)),
+                ),
+              ),
+            ],
+          );
+        }
+        return content;
       },
       home: AnimatedSwitcher(
         duration: const Duration(milliseconds: 180),

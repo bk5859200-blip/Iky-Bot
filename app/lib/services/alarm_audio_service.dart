@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'local_db_service.dart';
+import 'safe_logger.dart';
 import 'voice_service.dart';
 
 const String ikyAlarmPrefsPrefix = 'iky_alarm_meta_';
@@ -150,7 +151,7 @@ Future<void> ikyHandleNotificationAction(
 
     await onOpenChatTap?.call();
   } catch (e) {
-    debugPrint('ikyHandleNotificationAction warning: ${e.runtimeType}');
+    SafeLogger.warn('NotificationAction', 'warning: ${e.runtimeType}');
   }
 }
 
@@ -172,7 +173,7 @@ class AlarmAudioService {
       await AndroidAlarmManager.initialize();
       _initialized = true;
     } catch (e) {
-      debugPrint('AndroidAlarmManager init skipped: ${e.runtimeType}');
+      SafeLogger.warn('AlarmAudio', 'init skipped: ${e.runtimeType}');
     }
   }
 
@@ -317,7 +318,7 @@ class AlarmAudioService {
         );
       }
     } catch (e) {
-      debugPrint('fireReminderFromParams warning: ${e.runtimeType}');
+      SafeLogger.warn('AlarmAudio', 'fireReminder warning: ${e.runtimeType}');
     }
   }
 
@@ -381,7 +382,7 @@ class AlarmAudioService {
         params: params,
       );
     } catch (e) {
-      debugPrint('scheduleAlarm warning: ${e.runtimeType}');
+      SafeLogger.warn('AlarmAudio', 'scheduleAlarm warning: ${e.runtimeType}');
     }
   }
 
@@ -461,7 +462,7 @@ class AlarmAudioService {
         }
       }
     } catch (e) {
-      debugPrint('checkDueSafetyNet warning: ${e.runtimeType}');
+      SafeLogger.warn('AlarmAudio', 'checkDueSafetyNet warning: ${e.runtimeType}');
     }
   }
 
@@ -502,6 +503,27 @@ class AlarmAudioService {
         }
       }
       await prefs.setStringList(ikyActiveTaskAlarmIdsKey, kept);
+    } catch (_) {}
+  }
+
+  static Future<void> cancelAllScheduledAlarms() async {
+    if (kIsWeb) return;
+    await initialize();
+    if (!_initialized) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final existing = prefs.getStringList(ikyActiveTaskAlarmIdsKey) ?? <String>[];
+      for (final raw in existing) {
+        final id = int.tryParse(raw);
+        if (id != null) {
+          await AndroidAlarmManager.cancel(id);
+          await prefs.remove('$ikyAlarmPrefsPrefix$id');
+        }
+      }
+      await AndroidAlarmManager.cancel(95001);
+      await prefs.remove('${ikyAlarmPrefsPrefix}95001');
+      await prefs.remove(ikyActiveTaskAlarmIdsKey);
+      await prefs.remove(ikySafetyNetRemindersKey);
     } catch (_) {}
   }
 }

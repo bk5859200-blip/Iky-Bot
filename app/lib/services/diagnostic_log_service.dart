@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'safe_logger.dart';
 
 class DiagnosticEntry {
   final DateTime timestamp;
@@ -19,7 +20,7 @@ class DiagnosticEntry {
   }
 }
 
-/// Hidden in-app diagnostic ring-buffer (secrets/keys are never recorded).
+/// Hidden in-app diagnostic ring-buffer (secrets/keys/emails are always redacted).
 /// Reachable only via 7 taps on the version label inside Settings -> About.
 class DiagnosticLogService extends ChangeNotifier {
   static final DiagnosticLogService instance = DiagnosticLogService._internal();
@@ -45,7 +46,7 @@ class DiagnosticLogService extends ChangeNotifier {
         if (sep1 > 0 && sep2 > sep1) {
           final dt = DateTime.tryParse(line.substring(0, sep1)) ?? DateTime.now();
           final cat = line.substring(sep1 + 1, sep2);
-          final msg = line.substring(sep2 + 1);
+          final msg = SafeLogger.redact(line.substring(sep2 + 1));
           _entries.add(DiagnosticEntry(timestamp: dt, category: cat, message: msg));
         }
       }
@@ -53,7 +54,7 @@ class DiagnosticLogService extends ChangeNotifier {
   }
 
   void log(String category, String message) {
-    final safeMsg = _redactSecrets(message);
+    final safeMsg = SafeLogger.redact(message);
     final entry = DiagnosticEntry(
       timestamp: DateTime.now(),
       category: category,
@@ -76,6 +77,11 @@ class DiagnosticLogService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<void> clearInMemoryOnly() async {
+    _entries.clear();
+    notifyListeners();
+  }
+
   void _persistAsync() {
     Future(() async {
       try {
@@ -88,13 +94,5 @@ class DiagnosticLogService extends ChangeNotifier {
     });
   }
 
-  static String _redactSecrets(String raw) {
-    var out = raw;
-    out = out.replaceAll(RegExp(r'AIza[0-9A-Za-z\-_]{20,}'), '[REDACTED_KEY]');
-    out = out.replaceAll(RegExp(r'sk_[0-9A-Za-z]{16,}'), '[REDACTED_KEY]');
-    out = out.replaceAll(RegExp(r'ya29\.[0-9A-Za-z\-_\.]+'), '[REDACTED_TOKEN]');
-    out = out.replaceAll(RegExp(r'ghp_[0-9A-Za-z]{16,}'), '[REDACTED_GH]');
-    out = out.replaceAll(RegExp(r'github_pat_[0-9A-Za-z_]{16,}'), '[REDACTED_GH]');
-    return out;
-  }
+  static String redactSecrets(String raw) => SafeLogger.redact(raw);
 }

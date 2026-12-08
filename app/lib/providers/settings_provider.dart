@@ -1,11 +1,16 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../services/alarm_audio_service.dart';
+import '../services/background_worker.dart';
 import '../services/calendar_service.dart';
+import '../services/diagnostic_log_service.dart';
 import '../services/email_service.dart';
 import '../services/google_auth_service.dart';
 import '../services/local_db_service.dart';
 import '../services/local_notification_service.dart';
+import '../services/safe_logger.dart';
 import '../services/secret_store_service.dart';
 import '../services/voice_service.dart';
 import '../utils/time_formatter.dart';
@@ -36,13 +41,18 @@ class SettingsProvider extends ChangeNotifier {
     return null;
   }
 
+  static const MethodChannel _systemChannel = MethodChannel('iky/system');
+  static const Duration appLockBackgroundTimeout = Duration(seconds: 30);
+
   String _userName = '';
   String _userPronunciation = '';
   bool _onboardingDone = false;
   bool _prefsLoaded = false;
   ThemeMode _themeMode = ThemeMode.system;
   bool _appLockEnabled = false;
+  bool _hideRecentsPreview = false;
   bool _isAppLocked = false;
+  DateTime? _backgroundedAt;
   bool _use24HourFormat = false;
   TimeOfDay _briefingTime = const TimeOfDay(hour: 8, minute: 30);
   void Function()? onProfileNameChanged;
@@ -82,6 +92,8 @@ class SettingsProvider extends ChangeNotifier {
   bool get prefsLoaded => _prefsLoaded;
   ThemeMode get themeMode => _themeMode;
   bool get appLockEnabled => _appLockEnabled;
+  bool get hideRecentsToggle => _hideRecentsPreview;
+  bool get hideRecentsPreview => _appLockEnabled || _hideRecentsPreview;
   bool get isAppLocked => _isAppLocked;
   bool get use24HourFormat => _use24HourFormat;
   TimeOfDay get briefingTime => _briefingTime;
@@ -105,7 +117,9 @@ class SettingsProvider extends ChangeNotifier {
       final themeStr = prefs.getString('iky_theme_mode') ?? 'system';
       _themeMode = _parseThemeMode(themeStr);
       _appLockEnabled = prefs.getBool('iky_app_lock') ?? false;
+      _hideRecentsPreview = prefs.getBool('iky_hide_recents') ?? false;
       _isAppLocked = _appLockEnabled && _onboardingDone;
+      SafeLogger.registerSensitiveName(_userName);
       _use24HourFormat = prefs.getBool('iky_use_24h') ?? false;
       TimeFormatter.defaultUse24Hour = _use24HourFormat;
 
@@ -114,8 +128,19 @@ class SettingsProvider extends ChangeNotifier {
       _briefingTime = TimeOfDay(hour: bh, minute: bm);
     } catch (_) {}
     await _calendar.initialize();
+    await _syncWindowSecurityFlag();
     _prefsLoaded = true;
     notifyListeners();
+  }
+
+  Future<void> _syncWindowSecurityFlag() async {
+    if (_skipPlatformInit) return;
+    try {
+      await _systemChannel.invokeMethod<bool>(
+        'setSecureScreen',
+        {'enable': hideRecentsPreview},
+      );
+    } catch (_) {}
   }
 
   ThemeMode _parseThemeMode(String raw) {
@@ -171,6 +196,7 @@ class SettingsProvider extends ChangeNotifier {
     final changed = cleanName != _userName || cleanPron != _userPronunciation;
     _userName = cleanName;
     _userPronunciation = cleanPron;
+    SafeLogger.registerSensitiveName(cleanName);
     notifyListeners();
 
     if (!_skipPlatformInit) {
@@ -210,6 +236,7 @@ class SettingsProvider extends ChangeNotifier {
     if (incomingName.isNotEmpty && validateName(incomingName) == null) {
       _userName = incomingName;
       _userPronunciation = incomingPron;
+      SafeLogger.registerSensitiveName(incomingName);
     }
     _onboardingDone = true;
     _isAppLocked = false;
@@ -362,11 +389,80 @@ class SettingsProvider extends ChangeNotifier {
       _appLockEnabled = enable;
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('iky_app_lock', enable);
+      await _syncWindowSecurityFlag();
       notifyListeners();
       return true;
     } catch (_) {
       return false;
     }
+  }
+
+  Future<void> toggleHideRecentsPreview(bool enable) async {
+    _hideRecentsPreview = enable;
+    notifyListeners();
+    if (!_skipPlatformInit) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool('iky_hide_recents', enable);
+      } catch (_) {}
+      await _syncWindowSecurityFlag();
+    }
+  }
+
+  void markAppBackgrounded({DateTime? nowOverride}) {
+    if (!_appLockEnabled || !_onboardingDone) return;
+    _backgroundedAt ??= nowOverride ?? DateTime.now();
+  }
+
+  void onAppResumed({DateTime? nowOverride}) {
+    final bgAt = _backgroundedAt;
+    _backgroundedAt = null;
+    if (!_appLockEnabled || !_onboardingDone || bgAt == null) return;
+    final elapsed = (nowOverride ?? DateTime.now()).difference(bgAt);
+    if (elapsed >= appLockBackgroundTimeout) {
+      _isAppLocked = true;
+      notifyListeners();
+    }
+  }
+
+  Future<void> deleteAllUserData({VoidCallback? onAfterReset}) async {
+    await _voice.stopSpeaking();
+    await _voice.invalidateAllCache();
+    await _notifications?.cancelAllNotifications();
+    if (!_skipPlatformInit) {
+      await AlarmAudioService.cancelAllScheduledAlarms();
+      await BackgroundWorkerService.cancelAll();
+      try {
+        await _googleAuth?.signOut();
+      } catch (_) {}
+    }
+    await _secrets.clearAllSecrets();
+    await _db.wipeAllData();
+    if (!_skipPlatformInit) {
+      await DiagnosticLogService.instance.clear();
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.clear();
+      } catch (_) {}
+    } else {
+      await DiagnosticLogService.instance.clearInMemoryOnly();
+    }
+
+    _userName = '';
+    _userPronunciation = '';
+    SafeLogger.registerSensitiveName('');
+    _appLockEnabled = false;
+    _hideRecentsPreview = false;
+    _isAppLocked = false;
+    _backgroundedAt = null;
+    _onboardingDone = false;
+    _themeMode = ThemeMode.system;
+    _use24HourFormat = false;
+    TimeFormatter.defaultUse24Hour = false;
+    _briefingTime = const TimeOfDay(hour: 8, minute: 30);
+    await _syncWindowSecurityFlag();
+    onAfterReset?.call();
+    notifyListeners();
   }
 
   Future<bool> unlockApp() async {

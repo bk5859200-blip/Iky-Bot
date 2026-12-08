@@ -1,17 +1,20 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:sqflite/sqflite.dart';
+import 'package:sqflite_sqlcipher/sqflite.dart';
 import 'package:uuid/uuid.dart';
 import '../models/chat_message.dart';
 import '../models/conversation_summary.dart';
 import '../models/scheduled_task.dart';
 
 import 'diagnostic_log_service.dart';
+import 'secret_store_service.dart';
 
 class LocalDbService {
-  static const String _dbName = 'iky_bot_standalone.db';
-  static const int _dbVersion = 3;
+  static const String _legacyDbName = 'iky_bot_standalone.db';
+  static const String _dbName = 'iky_bot_encrypted.db';
+  static const int _dbVersion = 4;
   static const String _flagLegacyPurged = 'legacy_defaults_purged_v2';
 
   static const List<String> legacyDefaultTaskIds = [
@@ -34,6 +37,7 @@ class LocalDbService {
   ];
 
   final bool inMemoryOnly;
+  final SecretStoreService? _secrets;
   final _uuid = const Uuid();
   Database? _db;
 
@@ -49,7 +53,8 @@ class LocalDbService {
   bool _memLegacyPurged = false;
   final List<Map<String, String>> _pendingLegacyAlarmPurge = [];
 
-  LocalDbService({this.inMemoryOnly = false});
+  LocalDbService({this.inMemoryOnly = false, SecretStoreService? secrets})
+      : _secrets = secrets;
 
   /// Returns and clears any legacy seeded task `{id, title}` removed by the v2
   /// migration so alarms, notifications, and cached voice files can be cleaned up.
@@ -60,12 +65,23 @@ class LocalDbService {
     return copy;
   }
 
+  Future<String> _resolveDbKey() async {
+    final store = _secrets ?? SecretStoreService();
+    return store.getOrCreateDatabaseKey();
+  }
+
   Future<Database> _database() async {
     if (_db != null) return _db!;
     final dbDir = await getDatabasesPath();
     final dbPath = p.join(dbDir, _dbName);
+    final legacyPath = p.join(dbDir, _legacyDbName);
+    final encryptedExisted = await File(dbPath).exists();
+    final legacyExists = await File(legacyPath).exists();
+    final dbKey = await _resolveDbKey();
+
     _db = await openDatabase(
       dbPath,
+      password: dbKey,
       version: _dbVersion,
       onConfigure: (db) async {
         // Use WAL mode + busy timeout so concurrent reads from background alarm
@@ -159,8 +175,6 @@ class LocalDbService {
         await db.execute('''
           CREATE TABLE processed_emails (
             message_id TEXT PRIMARY KEY,
-            sender TEXT,
-            subject TEXT,
             processed_at TEXT NOT NULL
           )
         ''');
@@ -197,15 +211,127 @@ class LocalDbService {
         if (oldVersion < 3) {
           await _runV3TaskAuditMigration(db);
         }
+        if (oldVersion < 4) {
+          await _runV4EmailPrivacyMigration(db);
+        }
       },
       onOpen: (db) async {
         // Safety guard: ensure legacy defaults from v1 are cleaned once if missed,
-        // and v3 completed/audit schema is always present without deleting tasks.
+        // and v3/v4 schema is always present without losing tasks.
         await _runLegacyCleanupMigration(db);
         await _runV3TaskAuditMigration(db);
+        await _runV4EmailPrivacyMigration(db);
       },
     );
+
+    if (!encryptedExisted && legacyExists) {
+      await _migrateUnencryptedLegacyDb(_db!, legacyPath);
+    }
+
     return _db!;
+  }
+
+  Future<void> _migrateUnencryptedLegacyDb(Database targetDb, String legacyPath) async {
+    Database? legacyDb;
+    try {
+      legacyDb = await openDatabase(legacyPath, readOnly: true);
+      const copyTables = [
+        'tasks',
+        'task_audit_log',
+        'reminders',
+        'conversations',
+        'messages',
+        'memories',
+        'pending_actions',
+        'meta_flags',
+      ];
+      for (final tbl in copyTables) {
+        try {
+          final rows = await legacyDb.query(tbl);
+          for (final r in rows) {
+            await targetDb.insert(
+              tbl,
+              r,
+              conflictAlgorithm: ConflictAlgorithm.ignore,
+            );
+          }
+        } catch (_) {}
+      }
+      try {
+        final emailRows = await legacyDb.query(
+          'processed_emails',
+          columns: ['message_id', 'processed_at'],
+        );
+        for (final r in emailRows) {
+          await targetDb.insert(
+            'processed_emails',
+            r,
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+        }
+      } catch (_) {}
+    } catch (_) {
+    } finally {
+      try {
+        await legacyDb?.close();
+      } catch (_) {}
+      try {
+        await deleteDatabase(legacyPath);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _runV4EmailPrivacyMigration(Database db) async {
+    try {
+      final cols = await db.rawQuery('PRAGMA table_info(processed_emails)');
+      final names = cols.map((c) => (c['name'] ?? '').toString()).toSet();
+      if (names.contains('sender') || names.contains('subject')) {
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS processed_emails_min (
+            message_id TEXT PRIMARY KEY,
+            processed_at TEXT NOT NULL
+          )
+        ''');
+        await db.execute('''
+          INSERT OR IGNORE INTO processed_emails_min (message_id, processed_at)
+          SELECT message_id, processed_at FROM processed_emails
+        ''');
+        await db.execute('DROP TABLE processed_emails');
+        await db.execute('ALTER TABLE processed_emails_min RENAME TO processed_emails');
+      }
+    } catch (_) {}
+  }
+
+  Future<void> wipeAllData() async {
+    _memTasks.clear();
+    _memReminders.clear();
+    _memConversations.clear();
+    _memMessages.clear();
+    _memMemories.clear();
+    _memProcessedEmails.clear();
+    _memPendingActions.clear();
+    _memAuditLogs.clear();
+    _pendingLegacyAlarmPurge.clear();
+    _memLegacyPurged = true;
+
+    if (inMemoryOnly) return;
+    try {
+      await _db?.close();
+    } catch (_) {}
+    _db = null;
+    try {
+      final dbDir = await getDatabasesPath();
+      for (final name in [_dbName, _legacyDbName]) {
+        final full = p.join(dbDir, name);
+        await deleteDatabase(full);
+        for (final suffix in ['-wal', '-shm']) {
+          final f = File('$full$suffix');
+          if (await f.exists()) {
+            await f.delete();
+          }
+        }
+      }
+    } catch (_) {}
   }
 
   Future<void> _runV3TaskAuditMigration(Database db) async {
@@ -1187,8 +1313,6 @@ class LocalDbService {
       'processed_emails',
       {
         'message_id': messageId,
-        'sender': sender,
-        'subject': subject,
         'processed_at': DateTime.now().toIso8601String(),
       },
       conflictAlgorithm: ConflictAlgorithm.ignore,

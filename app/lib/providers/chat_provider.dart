@@ -238,6 +238,16 @@ class ChatProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  void resetAfterDataWipe() {
+    _conversations = [];
+    _conversationId = null;
+    _isLoading = false;
+    _isStreaming = false;
+    _messages.clear();
+    _addWelcomeGreeting();
+    notifyListeners();
+  }
+
   Future<void> sendMessage(String text, {bool isVoice = false}) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty) return;

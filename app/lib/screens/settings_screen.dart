@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
+import '../providers/task_provider.dart';
 import '../services/app_updater_service.dart';
 import '../services/calendar_service.dart';
 import '../services/diagnostic_log_service.dart';
@@ -240,7 +241,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                           await DiagnosticLogService.instance.clear();
                           setModal(() {});
                         },
-                        child: const Text('Clear'),
+                        child: const Text('Clear log'),
                       ),
                     ],
                   ),
@@ -1189,7 +1190,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                           fontWeight: FontWeight.w600, color: pal.textPrimary),
                     ),
                     subtitle: Text(
-                      'Require fingerprint or device PIN to open Iky',
+                      'Require fingerprint or device PIN on open and after 30s in background',
                       style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
                     ),
                     value: settings.appLockEnabled,
@@ -1203,6 +1204,49 @@ class _SettingsScreenState extends State<SettingsScreen>
                         );
                       }
                     },
+                  ),
+                ),
+                Divider(color: pal.border, height: 18),
+                Material(
+                  color: Colors.transparent,
+                  child: SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    secondary: const Icon(Icons.visibility_off_outlined),
+                    title: Text(
+                      'Hide content in recent apps',
+                      style: TextStyle(
+                          fontWeight: FontWeight.w600, color: pal.textPrimary),
+                    ),
+                    subtitle: Text(
+                      settings.appLockEnabled
+                          ? 'Always active while App Lock is enabled'
+                          : 'Blank screen preview in Android recent apps switcher',
+                      style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
+                    ),
+                    value: settings.hideRecentsPreview,
+                    onChanged: settings.appLockEnabled
+                        ? null
+                        : (v) => settings.toggleHideRecentsPreview(v),
+                  ),
+                ),
+                Divider(color: pal.border, height: 18),
+                Material(
+                  color: Colors.transparent,
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.shield_outlined, color: pal.textPrimary),
+                    title: Text(
+                      'What Iky shares',
+                      style: TextStyle(
+                          fontWeight: FontWeight.w600, color: pal.textPrimary),
+                    ),
+                    subtitle: Text(
+                      'See what leaves your phone and what stays private',
+                      style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
+                    ),
+                    trailing: Icon(Icons.chevron_right_rounded,
+                        color: pal.textSecondary),
+                    onTap: () => _showWhatIkySharesSheet(context, pal),
                   ),
                 ),
                 Divider(color: pal.border, height: 18),
@@ -1249,6 +1293,54 @@ class _SettingsScreenState extends State<SettingsScreen>
                     },
                   ),
                 ),
+                Divider(color: pal.border, height: 18),
+                Material(
+                  color: Colors.transparent,
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.delete_forever_outlined,
+                        color: AppColors.danger),
+                    title: const Text(
+                      'Delete all my data',
+                      style: TextStyle(
+                          fontWeight: FontWeight.w600, color: AppColors.danger),
+                    ),
+                    subtitle: Text(
+                      'Erase tasks, chats, cached audio, accounts & start fresh',
+                      style: TextStyle(fontSize: 12.5, color: pal.textSecondary),
+                    ),
+                    onTap: () async {
+                      final tasks = context.read<TaskProvider>();
+                      final confirmed = await showDialog<bool>(
+                        context: context,
+                        builder: (dCtx) => AlertDialog(
+                          title: const Text('Delete all my data?'),
+                          content: const Text(
+                              'This permanently deletes your encrypted database, saved accounts, cached voice files, alarms, and settings on this phone.'),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(dCtx, false),
+                              child: const Text('Cancel'),
+                            ),
+                            TextButton(
+                              onPressed: () => Navigator.pop(dCtx, true),
+                              child: const Text('Delete Everything',
+                                  style: TextStyle(color: AppColors.danger)),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirmed == true) {
+                        await settings.deleteAllUserData(
+                          onAfterReset: () {
+                            chat.resetAfterDataWipe();
+                            tasks.loadTasks();
+                          },
+                        );
+                      }
+                    },
+                  ),
+                ),
               ],
             ),
           ),
@@ -1285,7 +1377,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                           child: Padding(
                             padding: const EdgeInsets.symmetric(vertical: 4),
                             child: Text(
-                                'Version ${updater?.currentVersion ?? '2.0.4'}',
+                                'Version ${updater?.currentVersion ?? '2.0.5'}',
                                 style: TextStyle(
                                     fontSize: 13, color: pal.textSecondary)),
                           ),
@@ -1353,6 +1445,125 @@ class _SettingsScreenState extends State<SettingsScreen>
             ),
           ),
           const SizedBox(height: 28),
+        ],
+      ),
+    );
+  }
+
+  void _showWhatIkySharesSheet(BuildContext context, IkyPalette pal) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: pal.bg,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(22, 22, 22, 26),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'What Iky shares',
+                style: TextStyle(
+                  fontSize: 21,
+                  fontWeight: FontWeight.w700,
+                  color: pal.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Iky keeps your personal data on this phone whenever possible.',
+                style: TextStyle(fontSize: 13.5, color: pal.textSecondary),
+              ),
+              const SizedBox(height: 16),
+              _privacyInfoRow(
+                pal,
+                Icons.chat_bubble_outline_rounded,
+                'Chat messages',
+                'Message text goes to Google Gemini for answers and assistant actions.',
+              ),
+              const SizedBox(height: 12),
+              _privacyInfoRow(
+                pal,
+                Icons.record_voice_over_outlined,
+                'Voice replies',
+                'Only the text of replies goes to ElevenLabs to generate spoken audio.',
+              ),
+              const SizedBox(height: 12),
+              _privacyInfoRow(
+                pal,
+                Icons.mail_outline_rounded,
+                'Email & calendar content',
+                'Email and calendar content is read on the phone and only sent to Gemini when you ask about it.',
+              ),
+              const SizedBox(height: 12),
+              _privacyInfoRow(
+                pal,
+                Icons.lock_outline_rounded,
+                'Everything else stays on your phone',
+                'Nothing else leaves the phone — no analytics, no tracking, and no ads.',
+              ),
+              const SizedBox(height: 18),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Got it'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _privacyInfoRow(
+    IkyPalette pal,
+    IconData icon,
+    String title,
+    String body,
+  ) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: pal.card,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: pal.border),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 22, color: pal.textPrimary),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: pal.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  body,
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.35,
+                    color: pal.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );
