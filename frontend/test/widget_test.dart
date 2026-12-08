@@ -52,7 +52,10 @@ class _TestHarness {
   late final TaskProvider tasks;
   late final ChatProvider chat;
 
-  _TestHarness({http.Client? httpClient}) {
+  _TestHarness({
+    http.Client? httpClient,
+    Future<bool> Function(Uri uri)? launchUrlOverride,
+  }) {
     TimeFormatter.defaultUse24Hour = false;
     secrets = SecretStoreService(skipPlatformInit: true);
     db = LocalDbService(inMemoryOnly: true);
@@ -75,10 +78,9 @@ class _TestHarness {
     );
     notifications = LocalNotificationService(skipPlatformInit: true);
     updater = AppUpdaterService(
-      secrets: secrets,
-      httpClient: httpClient,
       skipPlatformInit: true,
       versionOverride: '2.0.4',
+      launchUrlOverride: launchUrlOverride,
     );
     agent = GeminiAgentService(
       secrets: secrets,
@@ -458,7 +460,12 @@ void main() {
       await tester.drag(find.byType(ListView), const Offset(0, -1400));
       await tester.pumpAndSettle();
       expect(find.text('Version 2.0.4'), findsOneWidget);
-      expect(find.text("Updates aren't available in this build."), findsOneWidget);
+      expect(
+        find.text(
+          'Download the newest IkyBot APK there, then tap it to install.',
+        ),
+        findsOneWidget,
+      );
       expect(find.text('Check for updates'), findsOneWidget);
       expect(find.text('Diagnostic & Task Audit'), findsNothing);
 
@@ -683,43 +690,25 @@ void main() {
       expect(logs.any((l) => l['action'] == 'complete' && l['caller'] == 'test.fire'), isTrue);
     });
 
-    test('AppUpdaterService compares semver & parses private release assets cleanly', () async {
-      expect(AppUpdaterService.compareSemver('v2.0.4', '2.0.3'), greaterThan(0));
-      expect(AppUpdaterService.compareSemver('2.0.3', '2.0.3+203'), 0);
-      expect(AppUpdaterService.compareSemver('2.0.2', '2.0.3'), lessThan(0));
-
-      final fakeRelease = {
-        'tag_name': 'v2.0.5',
-        'body': 'Bug fixes.\nSHA-256: `0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`',
-        'assets': [
-          {
-            'name': 'IkyBot-x86_64.apk',
-            'url': 'https://api.github.com/repos/u/r/releases/assets/1',
-            'size': 22000000,
-          },
-          {
-            'name': 'IkyBot-arm64-v8a-2.0.5.apk',
-            'url': 'https://api.github.com/repos/u/r/releases/assets/2',
-            'size': 21000000,
-          },
-        ],
-      };
-
-      final client = MockClient((req) async {
-        expect(req.headers['Authorization'], 'Bearer github_pat_test');
-        return http.Response(jsonEncode(fakeRelease), 200);
-      });
-      final h = _TestHarness(httpClient: client);
-      h.secrets.setTestOverrides(
-        githubRepo: 'u/r',
-        githubToken: 'github_pat_test',
-      );
-      final hasUpdate = await h.updater.checkForUpdate();
-      expect(hasUpdate, isTrue);
-      expect(h.updater.latestRelease?.assetName, 'IkyBot-arm64-v8a-2.0.5.apk');
+    test('AppUpdaterService opens GitHub releases page cleanly', () async {
+      expect(AppUpdaterService.normalizeVersion('v2.0.4+204'), '2.0.4');
       expect(
-        h.updater.latestRelease?.expectedSha256,
-        '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        AppUpdaterService.releasesPageUrl,
+        'https://github.com/bk5859200-blip/Iky-Bot/releases/latest',
+      );
+
+      Uri? launched;
+      final h = _TestHarness(
+        launchUrlOverride: (uri) async {
+          launched = uri;
+          return true;
+        },
+      );
+      final ok = await h.updater.openReleasesPage();
+      expect(ok, isTrue);
+      expect(
+        launched.toString(),
+        'https://github.com/bk5859200-blip/Iky-Bot/releases/latest',
       );
     });
 
@@ -748,7 +737,7 @@ void main() {
       expect(find.text("Done - I'll call you Sakuta"), findsOneWidget);
     });
 
-    test('Reminder message format, chat line, actions, and neutral updater strings', () async {
+    testWidgets('Reminder message format, chat line, actions, and About releases button', (tester) async {
       expect(
         buildReminderNotificationBody(
           taskTitle: 'Math',
@@ -766,11 +755,32 @@ void main() {
         ['Done', 'Snooze 10 min'],
       );
 
-      final h = _TestHarness();
-      final unconfiguredResult = await h.updater.checkForUpdate();
-      expect(unconfiguredResult, isFalse);
-      expect(h.updater.statusMessage, "Updates aren't available in this build.");
-      expect(h.updater.errorMessage, isNull);
+      Uri? openedUri;
+      final h = _TestHarness(
+        launchUrlOverride: (uri) async {
+          openedUri = uri;
+          return true;
+        },
+      );
+      await tester.pumpWidget(h.wrap(const SettingsScreen()));
+      await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.text('Check for updates'),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Download the newest IkyBot APK there, then tap it to install.'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Check for updates'));
+      await tester.pumpAndSettle();
+      expect(
+        openedUri.toString(),
+        'https://github.com/bk5859200-blip/Iky-Bot/releases/latest',
+      );
 
       final convId = await h.db.appendSystemChatMessage(
         text: 'Reminder: Math - WORK DONE ??',

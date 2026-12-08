@@ -1305,10 +1305,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              updater.updateAvailable &&
-                                      updater.latestRelease != null
-                                  ? 'Update available v${updater.latestRelease!.version}'
-                                  : 'App Updates',
+                              'App Updates',
                               style: TextStyle(
                                 fontWeight: FontWeight.w700,
                                 color: pal.textPrimary,
@@ -1316,100 +1313,33 @@ class _SettingsScreenState extends State<SettingsScreen>
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              updater.isConfigured
-                                  ? (updater.errorMessage ??
-                                      updater.statusMessage ??
-                                      'Check if a newer version is available')
-                                  : "Updates aren't available in this build.",
+                              'Download the newest IkyBot APK there, then tap it to install.',
                               style: TextStyle(
                                 fontSize: 12.5,
-                                color: !updater.isConfigured
-                                    ? pal.textSecondary
-                                    : (updater.updateAvailable
-                                        ? AppColors.statusActive
-                                        : pal.textSecondary),
+                                color: pal.textSecondary,
                               ),
                             ),
                           ],
                         ),
                       ),
+                      const SizedBox(width: 10),
                       OutlinedButton(
-                        onPressed: updater.isChecking || updater.isDownloading
-                            ? null
-                            : () => updater.checkForUpdate(),
-                        child: updater.isChecking
-                            ? const SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                    strokeWidth: 2),
-                              )
-                            : const Text('Check for updates'),
+                        onPressed: () async {
+                          final ok = await updater.openReleasesPage();
+                          if (!ok && context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text(
+                                  "Couldn't open your browser right now.",
+                                ),
+                              ),
+                            );
+                          }
+                        },
+                        child: const Text('Check for updates'),
                       ),
                     ],
                   ),
-                  if (updater.updateAvailable &&
-                      updater.latestRelease != null) ...[
-                    if (updater.latestRelease!.releaseNotes.isNotEmpty) ...[
-                      const SizedBox(height: 10),
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: pal.cardSubtle,
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        child: Text(
-                          updater.latestRelease!.releaseNotes,
-                          maxLines: 6,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: pal.textSecondary,
-                          ),
-                        ),
-                      ),
-                    ],
-                    if (updater.isDownloading) ...[
-                      const SizedBox(height: 10),
-                      LinearProgressIndicator(value: updater.downloadProgress),
-                      const SizedBox(height: 4),
-                      Text(
-                        '${(updater.downloadProgress * 100).toStringAsFixed(0)}%',
-                        style: TextStyle(
-                            fontSize: 12, color: pal.textSecondary),
-                      ),
-                    ],
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      width: double.infinity,
-                      child: ElevatedButton.icon(
-                        onPressed: updater.isDownloading
-                            ? null
-                            : () async {
-                                if (updater.downloadedApkPath != null) {
-                                  await updater.installDownloadedApk();
-                                  return;
-                                }
-                                final res =
-                                    await updater.downloadAndVerifyApk();
-                                if (!context.mounted) return;
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(content: Text(res.message)),
-                                );
-                                if (res.ok) {
-                                  await updater.installDownloadedApk();
-                                }
-                              },
-                        icon: Icon(updater.downloadedApkPath != null
-                            ? Icons.install_mobile_rounded
-                            : Icons.download_rounded),
-                        label: Text(updater.downloadedApkPath != null
-                            ? 'Install Update'
-                            : 'Download Update'),
-                      ),
-                    ),
-                  ],
                 ],
                 const SizedBox(height: 14),
                 SizedBox(

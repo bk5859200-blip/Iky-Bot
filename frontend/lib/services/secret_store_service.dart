@@ -17,10 +17,6 @@ class SecretStoreService extends ChangeNotifier {
       String.fromEnvironment('CALENDAR_ICAL_URL');
   static const String _buildGoogleWebClientId =
       String.fromEnvironment('GOOGLE_WEB_CLIENT_ID');
-  static const String _buildGithubRepo =
-      String.fromEnvironment('GITHUB_REPO');
-  static const String _buildGithubToken =
-      String.fromEnvironment('GITHUB_TOKEN');
 
   static const String kGmailAddress = 'iky_secret_gmail_address';
   static const String kGmailAppPassword = 'iky_secret_gmail_app_password';
@@ -101,9 +97,6 @@ class SecretStoreService extends ChangeNotifier {
       ? 'Google Sign-In'
       : (hasAppPassword ? 'App Password' : 'Not connected');
   bool get hasCalendarFallback => calendarIcalUrl.isNotEmpty;
-  String get githubRepo => _testGithubRepo ?? _buildGithubRepo.trim();
-  String get githubToken => _testGithubToken ?? _buildGithubToken.trim();
-  bool get hasGithubUpdater => githubRepo.isNotEmpty && githubToken.isNotEmpty;
 
   Future<void> initialize() async {
     if (_storage == null) {
@@ -152,18 +145,12 @@ class SecretStoreService extends ChangeNotifier {
   /// Test-only helper to inject temporary keys in memory during unit tests.
   String? _testGeminiOverride;
   String? _testElevenOverride;
-  String? _testGithubRepo;
-  String? _testGithubToken;
   void setTestOverrides({
     String? geminiKey,
     String? elevenLabsKey,
-    String? githubRepo,
-    String? githubToken,
   }) {
     _testGeminiOverride = geminiKey;
     _testElevenOverride = elevenLabsKey;
-    _testGithubRepo = githubRepo;
-    _testGithubToken = githubToken;
   }
 
   String get effectiveGeminiKey => _testGeminiOverride ?? geminiApiKey;

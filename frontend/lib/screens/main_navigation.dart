@@ -7,7 +7,6 @@ import 'package:quick_actions/quick_actions.dart';
 import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/task_provider.dart';
-import '../services/app_updater_service.dart';
 import '../services/briefing_service.dart';
 import '../services/google_auth_service.dart';
 import '../services/local_notification_service.dart';
@@ -276,9 +275,6 @@ class _MainNavigationState extends State<MainNavigation>
                     children: List.generate(navItems.length, (index) {
                       final active = _currentIndex == index;
                       final item = navItems[index];
-                      final showUpdateDot = index == 3 &&
-                          (context.watch<AppUpdaterService?>()?.updateAvailable ??
-                              false);
                       return Expanded(
                         child: Pressable(
                           enableHaptic: false,
@@ -291,35 +287,17 @@ class _MainNavigationState extends State<MainNavigation>
                               child: Row(
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
-                                  Stack(
-                                    clipBehavior: Clip.none,
-                                    children: [
-                                      AnimatedScale(
-                                        scale: active ? 1.06 : 0.96,
-                                        duration: const Duration(milliseconds: 220),
-                                        curve: Curves.easeOutBack,
-                                        child: Icon(
-                                          item.icon,
-                                          size: 20,
-                                          color: active
-                                              ? pal.pillFg
-                                              : pal.textSecondary,
-                                        ),
-                                      ),
-                                      if (showUpdateDot)
-                                        Positioned(
-                                          right: -3,
-                                          top: -2,
-                                          child: Container(
-                                            width: 8,
-                                            height: 8,
-                                            decoration: const BoxDecoration(
-                                              color: AppColors.pastelCoral,
-                                              shape: BoxShape.circle,
-                                            ),
-                                          ),
-                                        ),
-                                    ],
+                                  AnimatedScale(
+                                    scale: active ? 1.06 : 0.96,
+                                    duration: const Duration(milliseconds: 220),
+                                    curve: Curves.easeOutBack,
+                                    child: Icon(
+                                      item.icon,
+                                      size: 20,
+                                      color: active
+                                          ? pal.pillFg
+                                          : pal.textSecondary,
+                                    ),
                                   ),
                                   if (active) ...[
                                     const SizedBox(width: 5),

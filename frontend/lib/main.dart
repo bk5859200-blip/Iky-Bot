@@ -37,7 +37,7 @@ void main() async {
   final secretStore = SecretStoreService();
   await secretStore.initialize();
 
-  final updaterService = AppUpdaterService(secrets: secretStore);
+  final updaterService = AppUpdaterService();
   await updaterService.initialize();
 
   final dbService = LocalDbService();
@@ -80,7 +80,6 @@ void main() async {
     briefing: briefingService,
   );
   unawaited(agentService.discoverFastestModel());
-  unawaited(updaterService.checkDailyInBackground());
   if (secretStore.hasGoogleAuth) {
     unawaited(googleAuthService.restoreSessionSilently());
   }

@@ -12,9 +12,7 @@ $keys = @(
     "GMAIL_ADDRESS",
     "GMAIL_APP_PASSWORD",
     "CALENDAR_ICAL_URL",
-    "GOOGLE_WEB_CLIENT_ID",
-    "GITHUB_REPO",
-    "GITHUB_TOKEN"
+    "GOOGLE_WEB_CLIENT_ID"
 )
 
 $map = @{}
