@@ -1,0 +1,135 @@
+import 'package:flutter/material.dart';
+
+class AppColors {
+  // Light Surfaces
+  static const Color creamBackground = Color(0xFFF9F7F1);
+  static const Color cardBackground = Color(0xFFFFFFFF);
+  static const Color cardSubtle = Color(0xFFF3EFE6);
+
+  // Dark Surfaces (deep charcoal)
+  static const Color darkBackground = Color(0xFF121315);
+  static const Color darkCard = Color(0xFF1B1D21);
+  static const Color darkCardSubtle = Color(0xFF23262C);
+  static const Color darkBorder = Color(0xFF2E323A);
+
+  // Pills & Text
+  static const Color blackPill = Color(0xFF141414);
+  static const Color textPrimary = Color(0xFF191919);
+  static const Color textSecondary = Color(0xFF707070);
+  static const Color textTertiary = Color(0xFF9E9E9E);
+  static const Color textOnDark = Color(0xFFFFFFFF);
+
+  static const Color darkTextPrimary = Color(0xFFF4F2EC);
+  static const Color darkTextSecondary = Color(0xFFA4A8B2);
+  static const Color darkTextTertiary = Color(0xFF6E737D);
+
+  // Signature Accents
+  static const Color pastelTeal = Color(0xFF88D4C7);
+  static const Color pastelTealLight = Color(0xFFE5F7F4);
+  static const Color pastelTealDark = Color(0xFF1C322E);
+
+  static const Color pastelYellow = Color(0xFFFDE184);
+  static const Color pastelYellowLight = Color(0xFFFFF7DB);
+  static const Color pastelYellowDark = Color(0xFF2E291B);
+
+  static const Color pastelCoral = Color(0xFFFFB4A2);
+  static const Color pastelCoralLight = Color(0xFFFFECE8);
+  static const Color pastelCoralDark = Color(0xFF33211E);
+
+  static const Color pastelPurple = Color(0xFFD6CEF6);
+  static const Color pastelPurpleLight = Color(0xFFF3F0FD);
+  static const Color pastelPurpleDark = Color(0xFF252136);
+
+  // Status Colors
+  static const Color statusActive = Color(0xFF2E9E5B);
+  static const Color statusPaused = Color(0xFFED8B26);
+  static const Color danger = Color(0xFFE04848);
+
+  // Borders & Shadows
+  static const Color borderLight = Color(0xFFE8E4DA);
+  static const Color shadowSubtle = Color(0x0A000000);
+}
+
+class IkyPalette {
+  final bool isDark;
+  final Color bg;
+  final Color card;
+  final Color cardSubtle;
+  final Color border;
+  final Color textPrimary;
+  final Color textSecondary;
+  final Color textTertiary;
+  final Color pillBg;
+  final Color pillFg;
+  final Color tealTint;
+  final Color yellowTint;
+  final Color coralTint;
+  final Color purpleTint;
+  final Color userBubble;
+  final Color userBubbleText;
+  final Color botBubble;
+
+  const IkyPalette._({
+    required this.isDark,
+    required this.bg,
+    required this.card,
+    required this.cardSubtle,
+    required this.border,
+    required this.textPrimary,
+    required this.textSecondary,
+    required this.textTertiary,
+    required this.pillBg,
+    required this.pillFg,
+    required this.tealTint,
+    required this.yellowTint,
+    required this.coralTint,
+    required this.purpleTint,
+    required this.userBubble,
+    required this.userBubbleText,
+    required this.botBubble,
+  });
+
+  static IkyPalette of(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    if (dark) {
+      return const IkyPalette._(
+        isDark: true,
+        bg: AppColors.darkBackground,
+        card: AppColors.darkCard,
+        cardSubtle: AppColors.darkCardSubtle,
+        border: AppColors.darkBorder,
+        textPrimary: AppColors.darkTextPrimary,
+        textSecondary: AppColors.darkTextSecondary,
+        textTertiary: AppColors.darkTextTertiary,
+        pillBg: AppColors.pastelTeal,
+        pillFg: AppColors.blackPill,
+        tealTint: AppColors.pastelTealDark,
+        yellowTint: AppColors.pastelYellowDark,
+        coralTint: AppColors.pastelCoralDark,
+        purpleTint: AppColors.pastelPurpleDark,
+        userBubble: AppColors.pastelTeal,
+        userBubbleText: AppColors.blackPill,
+        botBubble: AppColors.darkCard,
+      );
+    }
+    return const IkyPalette._(
+      isDark: false,
+      bg: AppColors.creamBackground,
+      card: AppColors.cardBackground,
+      cardSubtle: AppColors.cardSubtle,
+      border: AppColors.borderLight,
+      textPrimary: AppColors.textPrimary,
+      textSecondary: AppColors.textSecondary,
+      textTertiary: AppColors.textTertiary,
+      pillBg: AppColors.blackPill,
+      pillFg: Colors.white,
+      tealTint: AppColors.pastelTealLight,
+      yellowTint: AppColors.pastelYellowLight,
+      coralTint: AppColors.pastelCoralLight,
+      purpleTint: AppColors.pastelPurpleLight,
+      userBubble: AppColors.blackPill,
+      userBubbleText: Colors.white,
+      botBubble: AppColors.cardBackground,
+    );
+  }
+}

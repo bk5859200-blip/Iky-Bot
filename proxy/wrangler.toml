@@ -1,0 +1,13 @@
+name = "iky-proxy"
+main = "src/index.js"
+compatibility_date = "2025-12-01"
+
+[vars]
+RATE_LIMIT_PER_MINUTE = "30"
+DAILY_QUOTA_LIMIT = "500"
+MAX_BODY_BYTES = "262144"
+
+# Optional KV namespace for distributed multi-POP rate/quota tracking:
+# [[kv_namespaces]]
+# binding = "RATE_LIMIT_KV"
+# id = "<your-kv-namespace-id>"

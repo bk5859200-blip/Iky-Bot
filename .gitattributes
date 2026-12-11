@@ -1,0 +1,20 @@
+# Auto-detect text files and normalize line endings
+* text=auto eol=lf
+
+# Windows scripts stay CRLF
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.ttf binary
+*.otf binary
+*.jar binary
+*.jks binary
+*.keystore binary
+*.apk binary
+*.aab binary

@@ -1,0 +1,556 @@
+import 'package:flutter/material.dart';
+import '../models/scheduled_task.dart';
+import '../models/todo_item.dart';
+import '../services/alarm_audio_service.dart';
+import '../services/briefing_service.dart';
+import '../services/calendar_service.dart';
+import '../services/diagnostic_log_service.dart';
+import '../services/email_service.dart';
+import '../services/local_db_service.dart';
+import '../services/local_notification_service.dart';
+import '../services/voice_service.dart';
+
+class TaskProvider extends ChangeNotifier {
+  final LocalDbService _db;
+  final LocalNotificationService? _localNotifications;
+  final BriefingService? _briefingService;
+  final EmailService? _emailService;
+  final VoiceService? _voiceService;
+  final CalendarService? _calendarService;
+  String Function()? getUserName;
+  String Function()? getSpokenName;
+  String Function()? getDefaultTodoReminderHhMm;
+
+  List<ScheduledTask> _tasks = [];
+  List<TodoItem> _todos = [];
+  List<Map<String, dynamic>> _reminders = [];
+  List<Map<String, dynamic>> _calendarEvents = [];
+  List<Map<String, dynamic>> _todayCalendarEvents = [];
+  bool _isLoading = false;
+  String? _errorMessage;
+  String _selectedFilter = 'all';
+  String _selectedSegment = 'todo'; // 'todo' | 'routines'
+
+  List<ScheduledTask> get tasks {
+    if (_selectedFilter == 'active') {
+      return _tasks.where((t) => !t.isCompleted && t.isActive).toList();
+    } else if (_selectedFilter == 'paused') {
+      return _tasks.where((t) => !t.isCompleted && !t.isActive).toList();
+    } else if (_selectedFilter == 'completed') {
+      return _tasks.where((t) => t.isCompleted).toList();
+    }
+    return List.unmodifiable(_tasks);
+  }
+
+  List<ScheduledTask> get completedTasks =>
+      _tasks.where((t) => t.isCompleted).toList();
+
+  List<ScheduledTask> get todayTasks =>
+      _tasks.where((t) => !t.isCompleted && t.isActive).take(5).toList();
+
+  List<TodoItem> get todos => List.unmodifiable(_todos);
+  List<TodoItem> get activeTodos => _todos.where((t) => !t.done).toList();
+  List<TodoItem> get todayTodos =>
+      _todos.where((t) => t.bucket() == 'today').toList();
+  List<TodoItem> get upcomingTodos =>
+      _todos.where((t) => t.bucket() == 'upcoming').toList();
+  List<TodoItem> get noDateTodos =>
+      _todos.where((t) => t.bucket() == 'no_date').toList();
+  List<TodoItem> get doneTodos =>
+      _todos.where((t) => t.done).toList();
+
+  List<Map<String, dynamic>> get reminders => List.unmodifiable(_reminders);
+  List<Map<String, dynamic>> get calendarEvents =>
+      List.unmodifiable(_calendarEvents);
+  List<Map<String, dynamic>> get todayCalendarEvents =>
+      List.unmodifiable(_todayCalendarEvents);
+  bool get isLoading => _isLoading;
+  String? get errorMessage => _errorMessage;
+  String get selectedFilter => _selectedFilter;
+  String get selectedSegment => _selectedSegment;
+
+  TaskProvider({
+    required LocalDbService db,
+    LocalNotificationService? localNotifications,
+    BriefingService? briefingService,
+    EmailService? emailService,
+    VoiceService? voiceService,
+    CalendarService? calendarService,
+    this.getUserName,
+    this.getSpokenName,
+    bool skipAutoLoad = false,
+  })  : _db = db,
+        _localNotifications = localNotifications,
+        _briefingService = briefingService,
+        _emailService = emailService,
+        _voiceService = voiceService,
+        _calendarService = calendarService {
+    if (!skipAutoLoad) {
+      loadTasks();
+    }
+  }
+
+  String _safeUserName() => (getUserName?.call() ?? '').trim();
+  String _safeSpokenName() {
+    final s = (getSpokenName?.call() ?? '').trim();
+    return s.isNotEmpty ? s : _safeUserName();
+  }
+
+  Future<void> _syncNotifications() async {
+    await _localNotifications?.syncScheduledTasks(
+      _tasks,
+      voiceService: _voiceService,
+      spokenName: _safeSpokenName(),
+      userName: _safeUserName(),
+    );
+  }
+
+  Future<void> loadTasks() async {
+    _isLoading = true;
+    _errorMessage = null;
+    notifyListeners();
+
+    try {
+      final purgedLegacy = _db.consumePendingLegacyAlarmPurge();
+      if (purgedLegacy.isNotEmpty && _localNotifications != null) {
+        for (final item in purgedLegacy) {
+          await _localNotifications!.cancelTaskSchedule(
+            item['id'] ?? '',
+            taskTitle: item['title'],
+            voiceService: _voiceService,
+            spokenName: _safeSpokenName(),
+          );
+        }
+      }
+      _tasks = List<ScheduledTask>.from(await _db.listTasks());
+      _todos = List<TodoItem>.from(await _db.listTodos());
+      _reminders = List<Map<String, dynamic>>.from(await _db.listReminders());
+      _calendarEvents =
+          List<Map<String, dynamic>>.from(await _db.listTrackedCalendarEvents());
+      if (_calendarService != null && _calendarService!.isConfigured) {
+        try {
+          _todayCalendarEvents = await _calendarService!.getTodayAgenda();
+        } catch (_) {}
+      } else {
+        _todayCalendarEvents = [];
+      }
+      await _syncNotifications();
+      await _syncTodoNotifications();
+    } catch (e) {
+      DiagnosticLogService.instance.log('Tasks', 'loadTasks error: $e');
+      _errorMessage = 'Could not load tasks right now.';
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
+  }
+
+  void setFilter(String filter) {
+    _selectedFilter = filter;
+    notifyListeners();
+  }
+
+  void setSegment(String segment) {
+    if (segment != 'todo' && segment != 'routines') return;
+    _selectedSegment = segment;
+    notifyListeners();
+  }
+
+  String _fallbackTodoTime() =>
+      getDefaultTodoReminderHhMm?.call() ?? '09:00';
+
+  Future<void> _syncTodoNotifications() async {
+    if (_localNotifications == null) return;
+    for (final todo in _todos) {
+      await _localNotifications!.scheduleTodoReminder(
+        todo,
+        voiceService: _voiceService,
+        spokenName: _safeSpokenName(),
+        userName: _safeUserName(),
+        fallbackTime: _fallbackTodoTime(),
+      );
+    }
+  }
+
+  Future<Map<String, dynamic>> addTodo({
+    required String title,
+    String? notes,
+    String? dueDate,
+    String? dueTime,
+    bool reminderEnabled = false,
+    String? reminderTime,
+    bool addToCalendar = false,
+  }) async {
+    final created = await _db.createTodo(
+      title: title,
+      notes: notes,
+      dueDate: dueDate,
+      dueTime: dueTime,
+      reminderEnabled: reminderEnabled,
+      reminderTime: reminderTime ??
+          (reminderEnabled
+              ? (dueTime != null && dueTime.trim().isNotEmpty
+                  ? dueTime.trim()
+                  : _fallbackTodoTime())
+              : null),
+      addToCalendar: addToCalendar,
+      caller: 'TaskProvider.addTodo',
+    );
+    if (created == null) {
+      return {'ok': false, 'reason': 'Could not save to-do.'};
+    }
+
+    TodoItem finalItem = created;
+    if (addToCalendar && created.dueDateParsed != null && _calendarService != null) {
+      final d = created.dueDateParsed!;
+      final hasTime = created.dueTime != null && created.dueTime!.trim().isNotEmpty;
+      int hh = 9;
+      int mm = 0;
+      if (hasTime) {
+        final parts = created.dueTime!.split(':');
+        hh = int.tryParse(parts[0]) ?? 9;
+        mm = parts.length > 1 ? (int.tryParse(parts[1]) ?? 0) : 0;
+      }
+      final calRes = await _calendarService!.createEvent(
+        title: created.title,
+        start: DateTime(d.year, d.month, d.day, hh, mm),
+        allDay: !hasTime,
+        description: created.notes,
+      );
+      if (calRes['ok'] == true) {
+        await _db.saveTrackedCalendarEvent({
+          ...calRes,
+          'event_id': calRes['id'],
+        });
+        final updated = await _db.updateTodo(
+          created.id,
+          calendarId: calRes['calendar_id']?.toString(),
+          calendarEventId: calRes['id']?.toString(),
+          caller: 'TaskProvider.linkCalendar',
+        );
+        if (updated != null) finalItem = updated;
+      }
+    }
+
+    _todos = List<TodoItem>.from(await _db.listTodos());
+    _calendarEvents = await _db.listTrackedCalendarEvents();
+    await _localNotifications?.scheduleTodoReminder(
+      finalItem,
+      voiceService: _voiceService,
+      spokenName: _safeSpokenName(),
+      userName: _safeUserName(),
+      fallbackTime: _fallbackTodoTime(),
+    );
+    notifyListeners();
+    return {'ok': true, 'id': finalItem.id, 'todo': finalItem};
+  }
+
+  Future<bool> toggleTodoDone(String todoId) async {
+    final existing = await _db.getTodo(todoId);
+    if (existing == null) return false;
+    final next = await _db.updateTodo(
+      todoId,
+      done: !existing.done,
+      caller: 'TaskProvider.toggleTodoDone',
+    );
+    if (next == null) return false;
+    _todos = List<TodoItem>.from(await _db.listTodos());
+    if (next.done) {
+      await _localNotifications?.cancelTodoReminder(todoId);
+    } else {
+      await _localNotifications?.scheduleTodoReminder(
+        next,
+        voiceService: _voiceService,
+        spokenName: _safeSpokenName(),
+        userName: _safeUserName(),
+        fallbackTime: _fallbackTodoTime(),
+      );
+    }
+    notifyListeners();
+    return true;
+  }
+
+  Future<bool> updateTodoItem(
+    String todoId, {
+    String? title,
+    String? notes,
+    bool clearNotes = false,
+    String? dueDate,
+    bool clearDueDate = false,
+    String? dueTime,
+    bool clearDueTime = false,
+    bool? reminderEnabled,
+    String? reminderTime,
+    bool clearReminderTime = false,
+  }) async {
+    final next = await _db.updateTodo(
+      todoId,
+      title: title,
+      notes: notes,
+      clearNotes: clearNotes,
+      dueDate: dueDate,
+      clearDueDate: clearDueDate,
+      dueTime: dueTime,
+      clearDueTime: clearDueTime,
+      reminderEnabled: reminderEnabled,
+      reminderTime: reminderTime,
+      clearReminderTime: clearReminderTime,
+      caller: 'TaskProvider.updateTodoItem',
+    );
+    if (next == null) return false;
+    _todos = List<TodoItem>.from(await _db.listTodos());
+    await _localNotifications?.scheduleTodoReminder(
+      next,
+      voiceService: _voiceService,
+      spokenName: _safeSpokenName(),
+      userName: _safeUserName(),
+      fallbackTime: _fallbackTodoTime(),
+    );
+    notifyListeners();
+    return true;
+  }
+
+  Future<bool> deleteTodoItem(String todoId) async {
+    final existing = await _db.getTodo(todoId);
+    final ok = await _db.deleteTodo(
+      todoId,
+      caller: 'TaskProvider.deleteTodoItem',
+    );
+    if (!ok) return false;
+    if (existing?.calendarEventId != null &&
+        existing!.calendarEventId!.isNotEmpty) {
+      await deleteTrackedCalendarEvent(existing.calendarEventId!);
+    }
+    await _localNotifications?.cancelTodoReminder(todoId);
+    _todos = List<TodoItem>.from(await _db.listTodos());
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> toggleTaskStatus(String taskId) async {
+    final index = _tasks.indexWhere((t) => t.id == taskId);
+    if (index == -1) return;
+
+    final next = await _db.toggleTask(taskId, caller: 'TaskProvider.toggleTask');
+    if (next != null) {
+      _tasks[index] = _tasks[index].copyWith(
+        isActive: next,
+        isCompleted: next ? false : _tasks[index].isCompleted,
+      );
+      notifyListeners();
+      await _syncNotifications();
+    }
+  }
+
+  Future<ScheduledTask?> addTask(Map<String, dynamic> taskData) async {
+    _isLoading = true;
+    notifyListeners();
+
+    try {
+      final created = await _db.createTask(
+        title: (taskData['title'] ?? 'Reminder').toString(),
+        description: (taskData['description'] ?? '').toString(),
+        triggerType: (taskData['trigger_type'] ?? 'time').toString(),
+        scheduleType: (taskData['schedule_type'] ?? 'daily').toString(),
+        timeOfDay: taskData['time_of_day']?.toString(),
+        dayOfWeek: taskData['day_of_week']?.toString(),
+        cronExpression: taskData['cron_expression']?.toString(),
+        eventType: taskData['event_type']?.toString(),
+        taskType: (taskData['task_type'] ?? 'automation').toString(),
+        isActive: taskData['is_active'] != false,
+        caller: 'TaskProvider.addTask',
+      );
+      _tasks = List<ScheduledTask>.from(_tasks)..insert(0, created);
+      await _syncNotifications();
+      return created;
+    } catch (e) {
+      DiagnosticLogService.instance.log('Tasks', 'addTask error: $e');
+      return null;
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> scheduleQuickOneMinuteAlert({
+    required String title,
+    String description = 'One-minute spoken reminder',
+    String? userName,
+    String? taskId,
+  }) async {
+    final spoken = _safeSpokenName();
+    final display = (userName ?? _safeUserName()).trim();
+    final ok = await _localNotifications?.scheduleSpokenOneShot(
+      id: DateTime.now().millisecondsSinceEpoch % 8900 + 1000,
+      delay: const Duration(minutes: 1),
+      title: title,
+      body: description,
+      payload: 'quick_1m',
+      voiceService: _voiceService,
+      spokenName: spoken,
+      userName: display,
+      taskId: taskId,
+      spokenText: LocalNotificationService.buildReminderSpeech(
+        title: title,
+        spokenName: spoken,
+      ),
+    );
+    return ok == true;
+  }
+
+  Future<Map<String, dynamic>> runTaskNow(
+    ScheduledTask task, {
+    String? userName,
+  }) async {
+    final display = (userName ?? _safeUserName()).trim();
+    final spoken = _safeSpokenName();
+    String body = task.description.isNotEmpty ? task.description : task.title;
+
+    if (task.taskType == 'briefing' && _briefingService != null) {
+      final briefing = await _briefingService!.buildTodayBriefing(
+        userName: display,
+        spokenName: spoken,
+      );
+      body = briefing.speechText;
+      if (_voiceService != null && _voiceService!.readUpdatesAloud) {
+        await _voiceService!.speak(briefing.speechText);
+      }
+    } else if (task.scheduleType == 'email_arrival' && _emailService != null) {
+      if (!_emailService!.isConfigured) {
+        body = 'Email is not linked yet — connect it in Settings.';
+      } else {
+        try {
+          final unread = await _emailService!.readUnreadEmails(maxResults: 3);
+          body = unread.isEmpty
+              ? 'Inbox is clear.'
+              : '${unread.length} unread — latest: "${unread.first['subject']}".';
+        } catch (_) {
+          body = 'Could not check inbox right now.';
+        }
+      }
+    } else if (_voiceService != null && _voiceService!.readUpdatesAloud) {
+      await _voiceService!.speak(
+        LocalNotificationService.buildReminderSpeech(
+          title: task.title,
+          spokenName: spoken,
+        ),
+      );
+    }
+
+    await _db.markTaskRan(task.id, caller: 'TaskProvider.runTaskNow');
+    await _db.appendSystemChatMessage(
+      text: buildReminderChatLine(
+        taskTitle: task.title,
+        note: task.description,
+      ),
+    );
+    await _localNotifications?.showNow(
+      id: task.id.hashCode.abs() % 89000,
+      title: task.taskType == 'briefing' ? 'Morning Briefing' : 'Reminder',
+      body: buildReminderNotificationBody(
+        taskTitle: task.title,
+        note: body,
+        userName: display,
+      ),
+      payload: task.taskType == 'briefing' ? 'briefing' : 'task:${task.id}',
+    );
+    await loadTasks();
+
+    return {'ok': true, 'task_id': task.id, 'result': body};
+  }
+
+  Future<ScheduledTask?> addDailyBriefingRoutine({
+    TimeOfDay time = const TimeOfDay(hour: 8, minute: 30),
+  }) async {
+    final hh = time.hour.toString().padLeft(2, '0');
+    final mm = time.minute.toString().padLeft(2, '0');
+    return addTask({
+      'title': 'Daily Morning Briefing',
+      'description':
+          'Reads your unread emails and today\'s calendar agenda aloud each morning',
+      'trigger_type': 'time',
+      'schedule_type': 'daily',
+      'time_of_day': '$hh:$mm',
+      'cron_expression': '${time.minute} ${time.hour} * * *',
+      'task_type': 'briefing',
+      'is_active': true,
+    });
+  }
+
+  Future<void> deleteTask(String taskId, {String? userName}) async {
+    ScheduledTask? removed;
+    for (final t in _tasks) {
+      if (t.id == taskId) {
+        removed = t;
+        break;
+      }
+    }
+    _tasks.removeWhere((t) => t.id == taskId);
+    notifyListeners();
+    await _db.deleteTask(taskId, caller: 'TaskProvider.deleteTask');
+    await _localNotifications?.cancelTaskSchedule(
+      taskId,
+      taskTitle: removed?.title,
+      voiceService: _voiceService,
+      spokenName: (userName ?? _safeSpokenName()).trim(),
+    );
+    await _syncNotifications();
+  }
+
+  Future<void> completeReminder(String reminderId) async {
+    await _db.deleteReminder(reminderId);
+    _reminders = await _db.listReminders();
+    notifyListeners();
+  }
+
+  Future<Map<String, dynamic>> createCalendarEventForTask({
+    required String title,
+    required DateTime start,
+    String? description,
+    String? recurrence,
+  }) async {
+    if (_calendarService == null) {
+      return {'ok': false, 'reason': 'Calendar service is unavailable.'};
+    }
+    final res = await _calendarService!.createEvent(
+      title: title,
+      start: start,
+      description: description,
+      recurrence: recurrence,
+    );
+    if (res['ok'] == true) {
+      await _db.saveTrackedCalendarEvent({
+        ...res,
+        'event_id': res['id'],
+      });
+      _calendarEvents = await _db.listTrackedCalendarEvents();
+      notifyListeners();
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> deleteTrackedCalendarEvent(String eventId) async {
+    final existing = await _db.getTrackedCalendarEvent(eventId);
+    if (existing == null) {
+      return {'ok': false, 'reason': 'Event not found.'};
+    }
+    final calId = (existing['calendar_id'] ?? '').toString();
+    if (_calendarService != null && calId.isNotEmpty) {
+      final res = await _calendarService!.deleteEvent(
+        calendarId: calId,
+        eventId: eventId,
+      );
+      if (res['ok'] != true) return res;
+    }
+    await _db.deleteTrackedCalendarEvent(eventId);
+    _calendarEvents = await _db.listTrackedCalendarEvents();
+    notifyListeners();
+    return {'ok': true, 'id': eventId, 'reason': 'Removed from calendar.'};
+  }
+
+  Future<bool> openTrackedCalendarEvent(Map<String, dynamic> event) async {
+    if (_calendarService == null) return false;
+    final dt = DateTime.tryParse((event['start_iso'] ?? '').toString());
+    return _calendarService!.openSystemCalendar(at: dt);
+  }
+}

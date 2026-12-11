@@ -1,0 +1,251 @@
+import 'dart:math' as math;
+import 'package:flutter/material.dart';
+import '../theme/app_colors.dart';
+import 'pressable.dart';
+
+class VoiceOrbWidget extends StatefulWidget {
+  final bool isListening;
+  final bool isSpeaking;
+  final double size;
+  final bool showLabel;
+  final bool showIdleOrb;
+  final VoidCallback? onTap;
+  final VoidCallback? onStop;
+
+  const VoiceOrbWidget({
+    super.key,
+    required this.isListening,
+    required this.isSpeaking,
+    this.size = 44,
+    this.showLabel = true,
+    this.showIdleOrb = false,
+    this.onTap,
+    this.onStop,
+  });
+
+  @override
+  State<VoiceOrbWidget> createState() => _VoiceOrbWidgetState();
+}
+
+class _VoiceOrbWidgetState extends State<VoiceOrbWidget>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1600),
+    )..repeat();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final active = widget.isListening || widget.isSpeaking;
+    if (!active && widget.showLabel && !widget.showIdleOrb) {
+      return const SizedBox.shrink();
+    }
+
+    final pal = IkyPalette.of(context);
+    final Color primary = widget.isListening
+        ? AppColors.danger
+        : widget.isSpeaking
+            ? AppColors.pastelTeal
+            : AppColors.pastelTeal;
+    final Color accent = widget.isListening
+        ? AppColors.pastelCoral
+        : AppColors.pastelYellow;
+
+    final String label = widget.isListening
+        ? 'Listening...'
+        : widget.isSpeaking
+            ? 'Iky is speaking...'
+            : 'Tap to talk';
+
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (context, _) {
+        final t = _controller.value;
+        final breath = 0.96 + 0.05 * math.sin(t * 2 * math.pi);
+        final pulse = 0.90 + 0.18 * math.sin(t * 2 * math.pi);
+        final ripple1 = 1.0 + 0.42 * t;
+        final ripple2 = 1.0 + 0.42 * ((t + 0.5) % 1.0);
+
+        final orbVisual = SizedBox(
+          width: widget.size * 1.48,
+          height: widget.size * 1.48,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              if (active) ...[
+                Transform.scale(
+                  scale: ripple1,
+                  child: Container(
+                    width: widget.size,
+                    height: widget.size,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: primary.withValues(alpha: (1 - t) * 0.24),
+                    ),
+                  ),
+                ),
+                Transform.scale(
+                  scale: ripple2,
+                  child: Container(
+                    width: widget.size,
+                    height: widget.size,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: accent.withValues(
+                        alpha: (1 - ((t + 0.5) % 1.0)) * 0.22,
+                      ),
+                    ),
+                  ),
+                ),
+              ] else
+                Transform.scale(
+                  scale: breath + 0.08,
+                  child: Container(
+                    width: widget.size * 1.12,
+                    height: widget.size * 1.12,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: AppColors.pastelTeal.withValues(alpha: 0.22),
+                    ),
+                  ),
+                ),
+              Transform.scale(
+                scale: active ? pulse : breath,
+                child: Container(
+                  width: widget.size * 0.94,
+                  height: widget.size * 0.94,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [primary, accent],
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: primary.withValues(alpha: 0.34),
+                        blurRadius: 14,
+                        spreadRadius: 2,
+                      ),
+                    ],
+                  ),
+                  child: Center(
+                    child: widget.isSpeaking
+                        ? _buildWaveform(t, widget.size * 0.42)
+                        : Icon(
+                            widget.isListening
+                                ? Icons.mic_rounded
+                                : Icons.graphic_eq_rounded,
+                            color: AppColors.blackPill,
+                            size: widget.size * 0.46,
+                          ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+
+        final interactiveOrb = widget.onTap != null
+            ? Pressable(
+                onTap: widget.onTap,
+                borderRadius: BorderRadius.circular(widget.size),
+                child: orbVisual,
+              )
+            : orbVisual;
+
+        if (!widget.showLabel) return interactiveOrb;
+
+        return AnimatedContainer(
+          duration: const Duration(milliseconds: 220),
+          margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: pal.card,
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(
+              color: (active ? primary : AppColors.pastelTeal)
+                  .withValues(alpha: 0.55),
+            ),
+            boxShadow: const [
+              BoxShadow(
+                color: AppColors.shadowSubtle,
+                blurRadius: 12,
+                offset: Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Row(
+            children: [
+              interactiveOrb,
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: pal.textPrimary,
+                  ),
+                ),
+              ),
+              if (active && widget.onStop != null)
+                Pressable(
+                  onTap: widget.onStop,
+                  borderRadius: BorderRadius.circular(20),
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                    decoration: BoxDecoration(
+                      color: pal.pillBg,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(
+                      'Stop',
+                      style: TextStyle(
+                        color: pal.pillFg,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildWaveform(double t, double maxH) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: List.generate(4, (i) {
+        final wave =
+            0.35 + 0.65 * math.sin((t * 2 + i * 0.35) * math.pi).abs();
+        return Container(
+          width: 3,
+          height: math.max(4, maxH * wave),
+          margin: const EdgeInsets.symmetric(horizontal: 1.5),
+          decoration: BoxDecoration(
+            color: AppColors.blackPill,
+            borderRadius: BorderRadius.circular(2),
+          ),
+        );
+      }),
+    );
+  }
+}

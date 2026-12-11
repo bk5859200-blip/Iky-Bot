@@ -1,0 +1,43 @@
+#!/usr/bin/env sh
+set -eu
+
+# 1. Block forbidden secret/binary files from ever being staged
+FORBIDDEN=$(git diff --cached --name-only --diff-filter=ACM | grep -E -i '(^|/)(env\.json|\.env(\..*)?|key\.properties|local\.properties|credentials\.json|token\.json|google-services\.json|\.dev\.vars)$|\.(jks|keystore|apk|aab|db|sqlite|sqlite3)$|(^|/)keys/|(^|/)tts_cache/' || true)
+if [ -n "$FORBIDDEN" ]; then
+  echo "[pre-commit] ERROR: Forbidden secret/keystore/artifact file staged:"
+  echo "$FORBIDDEN"
+  exit 1
+fi
+
+# 2. Run gitleaks on staged changes if installed; otherwise run built-in pattern check
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks protect --staged --redact --verbose --config .gitleaks.toml
+else
+  if command -v python >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1; then
+    PY=$(command -v python3 || command -v python)
+    "$PY" - <<'PYEOF'
+import subprocess, re, sys
+diff = subprocess.check_output(['git', 'diff', '--cached', '--unified=0', '--no-color'], text=True, errors='ignore')
+rules = [
+    ('Gemini API key', re.compile(r'^\+.*AIza[0-9A-Za-z_-]{20,}')),
+    ('Gemini AQ key', re.compile(r'^\+.*AQ\.[0-9A-Za-z_-]{30,}')),
+    ('ElevenLabs key', re.compile(r'^\+.*sk_[0-9A-Za-z]{24,}')),
+    ('GitHub token', re.compile(r'^\+.*(github_pat_[0-9A-Za-z_]{12,}|ghp_[0-9A-Za-z]{20,})')),
+    ('OAuth secret', re.compile(r'^\+.*GOCSPX-[0-9A-Za-z_-]{12,}')),
+    ('Private key', re.compile(r'^\+.*-----BEGIN[^-]*KEY-----')),
+    ('Keystore password literal', re.compile(r'^\+\s*(storePassword|keyPassword)\s*=\s*["\x27]?[^{"\x27\s]+')),
+]
+hits = []
+for line in diff.splitlines():
+    if any(ok in line for ok in ('your-keystore-password', 'your-key-password', 'keystoreProperties', 'TEST_')):
+        continue
+    for name, rx in rules:
+        if rx.match(line):
+            hits.append(name)
+if hits:
+    print('[pre-commit] ERROR: Potential secret pattern detected in staged diff:', ', '.join(sorted(set(hits))))
+    print('[pre-commit] Install gitleaks and verify before committing.')
+    sys.exit(1)
+PYEOF
+  fi
+fi

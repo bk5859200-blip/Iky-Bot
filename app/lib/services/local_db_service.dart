@@ -1,0 +1,2305 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_sqlcipher/sqflite.dart';
+import 'package:uuid/uuid.dart';
+import '../models/chat_message.dart';
+import '../models/conversation_summary.dart';
+import '../models/memory_item.dart';
+import '../models/scheduled_task.dart';
+import '../models/todo_item.dart';
+
+import 'diagnostic_log_service.dart';
+import 'secret_store_service.dart';
+
+class LocalDbService {
+  static const String _legacyDbName = 'iky_bot_standalone.db';
+  static const String _dbName = 'iky_bot_encrypted.db';
+  static const int _dbVersion = 7;
+  static const String _flagLegacyPurged = 'legacy_defaults_purged_v2';
+
+  static const List<String> legacyDefaultTaskIds = [
+    'task_briefing_daily',
+    'task_vip_email',
+    'task_hydration',
+  ];
+  static const List<String> legacyDefaultTaskTitles = [
+    'Daily Morning Briefing',
+    'VIP Email Monitor',
+    'Drink Water & Desk Stretch',
+  ];
+  static const List<String> legacyDefaultReminderIds = [
+    'rem_default_1',
+    'rem_default_2',
+  ];
+  static const List<String> legacyDefaultReminderTitles = [
+    'Submit weekly engineering progress update',
+    'Review upcoming calendar deadlines',
+  ];
+
+  final bool inMemoryOnly;
+  final SecretStoreService? _secrets;
+  final _uuid = const Uuid();
+  Database? _db;
+  Future<Database>? _openingDb;
+
+  @visibleForTesting
+  Future<String> Function()? dbDirOverride;
+  @visibleForTesting
+  Future<Database> Function(
+    String path, {
+    String? password,
+    int? version,
+    bool readOnly,
+    OnDatabaseConfigureFn? onConfigure,
+    OnDatabaseCreateFn? onCreate,
+    OnDatabaseVersionChangeFn? onUpgrade,
+    OnDatabaseOpenFn? onOpen,
+  })? openDatabaseOverride;
+  @visibleForTesting
+  Future<void> Function(String path)? deleteDatabaseOverride;
+  @visibleForTesting
+  Future<bool> Function(String path)? fileExistsOverride;
+
+  // In-memory store fallback used for unit/widget tests without platform sqflite
+  final List<ScheduledTask> _memTasks = [];
+  final List<TodoItem> _memTodos = [];
+  final List<Map<String, dynamic>> _memReminders = [];
+  final List<Map<String, dynamic>> _memConversations = [];
+  final List<Map<String, dynamic>> _memMessages = [];
+  final Map<String, Map<String, dynamic>> _memMemories = {};
+  final Set<String> _memProcessedEmails = {};
+  final Map<String, ActionConfirmation> _memPendingActions = {};
+  final List<Map<String, dynamic>> _memAuditLogs = [];
+  final Map<String, Map<String, dynamic>> _memTrackedCalendarEvents = {};
+  bool _memLegacyPurged = false;
+  final List<Map<String, String>> _pendingLegacyAlarmPurge = [];
+
+  LocalDbService({this.inMemoryOnly = false, SecretStoreService? secrets})
+      : _secrets = secrets;
+
+  /// Returns and clears any legacy seeded task `{id, title}` removed by the v2
+  /// migration so alarms, notifications, and cached voice files can be cleaned up.
+  List<Map<String, String>> consumePendingLegacyAlarmPurge() {
+    if (_pendingLegacyAlarmPurge.isEmpty) return const [];
+    final copy = List<Map<String, String>>.from(_pendingLegacyAlarmPurge);
+    _pendingLegacyAlarmPurge.clear();
+    return copy;
+  }
+
+  Future<String> _resolveDbKey({required bool dbFileExists}) async {
+    final store = _secrets ?? SecretStoreService();
+    return store.getOrCreateDatabaseKey(dbFileExists: dbFileExists);
+  }
+
+  Future<bool> _pathExists(String path) {
+    if (fileExistsOverride != null) return fileExistsOverride!(path);
+    return File(path).exists();
+  }
+
+  Future<Database> _openDbImpl(
+    String path, {
+    String? password,
+    int? version,
+    bool readOnly = false,
+    OnDatabaseConfigureFn? onConfigure,
+    OnDatabaseCreateFn? onCreate,
+    OnDatabaseVersionChangeFn? onUpgrade,
+    OnDatabaseOpenFn? onOpen,
+  }) {
+    if (openDatabaseOverride != null) {
+      return openDatabaseOverride!(
+        path,
+        password: password,
+        version: version,
+        readOnly: readOnly,
+        onConfigure: onConfigure,
+        onCreate: onCreate,
+        onUpgrade: onUpgrade,
+        onOpen: onOpen,
+      );
+    }
+    return openDatabase(
+      path,
+      password: password,
+      version: version,
+      readOnly: readOnly,
+      onConfigure: onConfigure,
+      onCreate: onCreate,
+      onUpgrade: onUpgrade,
+      onOpen: onOpen,
+    );
+  }
+
+  Future<void> close() async {
+    try {
+      await _db?.close();
+    } catch (_) {}
+    _db = null;
+  }
+
+  Future<Database> _database() async {
+    if (_db != null) return _db!;
+    if (_openingDb != null) return _openingDb!;
+    final future = _openDatabaseSynchronized();
+    _openingDb = future;
+    try {
+      final db = await future;
+      _db = db;
+      return db;
+    } finally {
+      if (identical(_openingDb, future)) {
+        _openingDb = null;
+      }
+    }
+  }
+
+  Future<Database> _openDatabaseSynchronized() async {
+    final dbDir = dbDirOverride != null
+        ? await dbDirOverride!()
+        : await getDatabasesPath();
+    final dbPath = p.join(dbDir, _dbName);
+    final legacyPath = p.join(dbDir, _legacyDbName);
+    final encryptedExisted = await _pathExists(dbPath);
+    final legacyExists = await _pathExists(legacyPath);
+    final dbKey = await _resolveDbKey(dbFileExists: encryptedExisted);
+
+    final opened = await _openDbImpl(
+      dbPath,
+      password: dbKey,
+      version: _dbVersion,
+      onConfigure: (db) async {
+        // Use WAL mode + busy timeout so concurrent reads from background alarm
+        // isolates and main isolate never corrupt or lock out saved tasks.
+        try {
+          await db.rawQuery('PRAGMA journal_mode=WAL;');
+          await db.rawQuery('PRAGMA busy_timeout=5000;');
+        } catch (_) {}
+      },
+      onCreate: (db, version) async {
+        await db.execute('''
+          CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            trigger_type TEXT NOT NULL,
+            schedule_type TEXT NOT NULL,
+            cron_expression TEXT,
+            time_of_day TEXT,
+            day_of_week TEXT,
+            event_type TEXT,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            is_completed INTEGER NOT NULL DEFAULT 0,
+            completed_at TEXT,
+            task_type TEXT NOT NULL DEFAULT 'automation',
+            last_run TEXT,
+            next_run TEXT,
+            created_at TEXT NOT NULL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE task_audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            title TEXT,
+            action TEXT NOT NULL,
+            caller TEXT NOT NULL,
+            reason TEXT,
+            timestamp TEXT NOT NULL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE reminders (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            due_date TEXT,
+            is_completed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE conversations (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            last_message TEXT,
+            message_count INTEGER NOT NULL DEFAULT 0,
+            rolling_summary TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE messages (
+            id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL,
+            is_user INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            tool_calls_json TEXT,
+            confirmation_json TEXT,
+            action_json TEXT,
+            is_voice INTEGER NOT NULL DEFAULT 0,
+            timestamp TEXT NOT NULL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE INDEX idx_messages_conv ON messages (conversation_id, timestamp)
+        ''');
+
+        await db.execute('''
+          CREATE TABLE memories (
+            key TEXT PRIMARY KEY,
+            id TEXT,
+            value TEXT NOT NULL,
+            text TEXT,
+            category TEXT NOT NULL DEFAULT 'fact',
+            created_at TEXT,
+            last_used_at TEXT,
+            updated_at TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'explicit',
+            pinned INTEGER NOT NULL DEFAULT 0
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE processed_emails (
+            message_id TEXT PRIMARY KEY,
+            processed_at TEXT NOT NULL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE pending_actions (
+            action_id TEXT PRIMARY KEY,
+            action_type TEXT NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            is_confirmed INTEGER NOT NULL DEFAULT 0,
+            is_cancelled INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE meta_flags (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+          )
+        ''');
+        await _runV5CalendarEventsMigration(db);
+        await _runV6MemoryUpgradeMigration(db);
+        await _runV7TodosMigration(db);
+        // Fresh v2 installs have zero defaults and are already marked clean.
+        await db.insert('meta_flags', {
+          'key': _flagLegacyPurged,
+          'value': '1',
+        });
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await _runLegacyCleanupMigration(db);
+        }
+        if (oldVersion < 3) {
+          await _runV3TaskAuditMigration(db);
+        }
+        if (oldVersion < 4) {
+          await _runV4EmailPrivacyMigration(db);
+        }
+        if (oldVersion < 5) {
+          await _runV5CalendarEventsMigration(db);
+        }
+        if (oldVersion < 6) {
+          await _runV6MemoryUpgradeMigration(db);
+        }
+        if (oldVersion < 7) {
+          await _runV7TodosMigration(db);
+        }
+      },
+      onOpen: (db) async {
+        // Safety guard: ensure legacy defaults from v1 are cleaned once if missed,
+        // and v3/v4/v5/v6/v7 schema is always present without losing tasks.
+        await _runLegacyCleanupMigration(db);
+        await _runV3TaskAuditMigration(db);
+        await _runV4EmailPrivacyMigration(db);
+        await _runV5CalendarEventsMigration(db);
+        await _runV6MemoryUpgradeMigration(db);
+        await _runV7TodosMigration(db);
+      },
+    );
+
+    if (legacyExists) {
+      await _migrateUnencryptedLegacyDb(opened, legacyPath);
+    }
+
+    return opened;
+  }
+
+  Future<void> _migrateUnencryptedLegacyDb(
+    Database targetDb,
+    String legacyPath,
+  ) async {
+    Database? legacyDb;
+    bool migratedOk = false;
+    try {
+      legacyDb = await _openDbImpl(legacyPath, readOnly: true);
+      final tableRows = await legacyDb.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type='table'",
+      );
+      final legacyTables =
+          tableRows.map((r) => (r['name'] ?? '').toString()).toSet();
+
+      const copyTables = [
+        'tasks',
+        'todos',
+        'task_audit_log',
+        'reminders',
+        'conversations',
+        'messages',
+        'memories',
+        'pending_actions',
+        'iky_calendar_events',
+        'meta_flags',
+      ];
+      for (final tbl in copyTables) {
+        if (!legacyTables.contains(tbl)) continue;
+        final rows = await legacyDb.query(tbl);
+        for (final r in rows) {
+          await targetDb.insert(
+            tbl,
+            r,
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+        }
+      }
+      if (legacyTables.contains('processed_emails')) {
+        final emailRows = await legacyDb.query(
+          'processed_emails',
+          columns: ['message_id', 'processed_at'],
+        );
+        for (final r in emailRows) {
+          await targetDb.insert(
+            'processed_emails',
+            r,
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+        }
+      }
+      migratedOk = true;
+    } catch (e) {
+      DiagnosticLogService.instance.log(
+        'TASK_DB',
+        'Legacy DB migration deferred (${e.runtimeType})',
+      );
+    } finally {
+      try {
+        await legacyDb?.close();
+      } catch (_) {}
+      if (migratedOk) {
+        try {
+          if (deleteDatabaseOverride != null) {
+            await deleteDatabaseOverride!(legacyPath);
+          } else {
+            await deleteDatabase(legacyPath);
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
+  Future<void> _runV4EmailPrivacyMigration(Database db) async {
+    try {
+      final cols = await db.rawQuery('PRAGMA table_info(processed_emails)');
+      final names = cols.map((c) => (c['name'] ?? '').toString()).toSet();
+      if (names.contains('sender') || names.contains('subject')) {
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS processed_emails_min (
+            message_id TEXT PRIMARY KEY,
+            processed_at TEXT NOT NULL
+          )
+        ''');
+        await db.execute('''
+          INSERT OR IGNORE INTO processed_emails_min (message_id, processed_at)
+          SELECT message_id, processed_at FROM processed_emails
+        ''');
+        await db.execute('DROP TABLE processed_emails');
+        await db.execute('ALTER TABLE processed_emails_min RENAME TO processed_emails');
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _runV5CalendarEventsMigration(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS iky_calendar_events (
+        event_id TEXT PRIMARY KEY,
+        calendar_id TEXT NOT NULL,
+        calendar_name TEXT,
+        title TEXT NOT NULL,
+        description TEXT,
+        location TEXT,
+        start_iso TEXT NOT NULL,
+        end_iso TEXT NOT NULL,
+        all_day INTEGER NOT NULL DEFAULT 0,
+        recurrence TEXT,
+        reminder_minutes INTEGER NOT NULL DEFAULT 10,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    try {
+      final msgCols = await db.rawQuery('PRAGMA table_info(messages)');
+      final msgNames = msgCols.map((c) => (c['name'] ?? '').toString()).toSet();
+      if (!msgNames.contains('action_json')) {
+        await db.execute('ALTER TABLE messages ADD COLUMN action_json TEXT');
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _runV6MemoryUpgradeMigration(Database db) async {
+    try {
+      final cols = await db.rawQuery('PRAGMA table_info(memories)');
+      final names = cols.map((c) => (c['name'] ?? '').toString()).toSet();
+      if (names.isNotEmpty) {
+        if (!names.contains('id')) {
+          await db.execute('ALTER TABLE memories ADD COLUMN id TEXT');
+        }
+        if (!names.contains('text')) {
+          await db.execute('ALTER TABLE memories ADD COLUMN text TEXT');
+        }
+        if (!names.contains('created_at')) {
+          await db.execute('ALTER TABLE memories ADD COLUMN created_at TEXT');
+        }
+        if (!names.contains('last_used_at')) {
+          await db.execute('ALTER TABLE memories ADD COLUMN last_used_at TEXT');
+        }
+        if (!names.contains('source')) {
+          await db.execute(
+            "ALTER TABLE memories ADD COLUMN source TEXT NOT NULL DEFAULT 'explicit'",
+          );
+        }
+        if (!names.contains('pinned')) {
+          await db.execute(
+            'ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0',
+          );
+        }
+      }
+    } catch (_) {}
+    try {
+      final cCols = await db.rawQuery('PRAGMA table_info(conversations)');
+      final cNames = cCols.map((c) => (c['name'] ?? '').toString()).toSet();
+      if (cNames.isNotEmpty && !cNames.contains('rolling_summary')) {
+        await db.execute(
+          'ALTER TABLE conversations ADD COLUMN rolling_summary TEXT',
+        );
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _runV7TodosMigration(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS todos (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        notes TEXT,
+        due_date TEXT,
+        due_time TEXT,
+        done INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        completed_at TEXT,
+        reminder_enabled INTEGER NOT NULL DEFAULT 0,
+        reminder_time TEXT,
+        add_to_calendar INTEGER NOT NULL DEFAULT 0,
+        calendar_id TEXT,
+        calendar_event_id TEXT
+      )
+    ''');
+  }
+
+  Future<void> wipeAllData() async {
+    _memTasks.clear();
+    _memTodos.clear();
+    _memReminders.clear();
+    _memConversations.clear();
+    _memMessages.clear();
+    _memMemories.clear();
+    _memProcessedEmails.clear();
+    _memPendingActions.clear();
+    _memAuditLogs.clear();
+    _memTrackedCalendarEvents.clear();
+    _pendingLegacyAlarmPurge.clear();
+    _memLegacyPurged = true;
+
+    if (inMemoryOnly) return;
+    try {
+      await _db?.close();
+    } catch (_) {}
+    _db = null;
+    try {
+      final dbDir = await getDatabasesPath();
+      for (final name in [_dbName, _legacyDbName]) {
+        final full = p.join(dbDir, name);
+        await deleteDatabase(full);
+        for (final suffix in ['-wal', '-shm']) {
+          final f = File('$full$suffix');
+          if (await f.exists()) {
+            await f.delete();
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _runV3TaskAuditMigration(Database db) async {
+    final cols = await db.rawQuery('PRAGMA table_info(tasks)');
+    final names = cols.map((c) => (c['name'] ?? '').toString()).toSet();
+    if (!names.contains('is_completed')) {
+      await db.execute(
+        'ALTER TABLE tasks ADD COLUMN is_completed INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!names.contains('completed_at')) {
+      await db.execute('ALTER TABLE tasks ADD COLUMN completed_at TEXT');
+    }
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS task_audit_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        title TEXT,
+        action TEXT NOT NULL,
+        caller TEXT NOT NULL,
+        reason TEXT,
+        timestamp TEXT NOT NULL
+      )
+    ''');
+  }
+
+  /// One-time migration from v1 -> v2: removes ONLY old auto-seeded sample rows
+  /// flagged by ID/exact legacy title, and records them for alarm/audio cancellation.
+  Future<void> _runLegacyCleanupMigration(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS meta_flags (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    ''');
+    final flagRows = await db.query(
+      'meta_flags',
+      where: 'key = ?',
+      whereArgs: [_flagLegacyPurged],
+      limit: 1,
+    );
+    if (flagRows.isNotEmpty && flagRows.first['value'] == '1') {
+      return;
+    }
+
+    final idPlaceholders = List.filled(legacyDefaultTaskIds.length, '?').join(',');
+    final titlePlaceholders = List.filled(legacyDefaultTaskTitles.length, '?').join(',');
+    final matchingTasks = await db.query(
+      'tasks',
+      columns: ['id', 'title'],
+      where: "id IN ($idPlaceholders) OR (id NOT LIKE 'task_%' AND title IN ($titlePlaceholders))",
+      whereArgs: [...legacyDefaultTaskIds, ...legacyDefaultTaskTitles],
+    );
+    for (final r in matchingTasks) {
+      _pendingLegacyAlarmPurge.add({
+        'id': (r['id'] ?? '').toString(),
+        'title': (r['title'] ?? '').toString(),
+      });
+    }
+
+    await db.delete(
+      'tasks',
+      where: "id IN ($idPlaceholders) OR (id NOT LIKE 'task_%' AND title IN ($titlePlaceholders))",
+      whereArgs: [...legacyDefaultTaskIds, ...legacyDefaultTaskTitles],
+    );
+
+    final remIdPlaceholders =
+        List.filled(legacyDefaultReminderIds.length, '?').join(',');
+    final remTitlePlaceholders =
+        List.filled(legacyDefaultReminderTitles.length, '?').join(',');
+    await db.delete(
+      'reminders',
+      where: 'id IN ($remIdPlaceholders) OR title IN ($remTitlePlaceholders)',
+      whereArgs: [...legacyDefaultReminderIds, ...legacyDefaultReminderTitles],
+    );
+
+    await db.insert(
+      'meta_flags',
+      {'key': _flagLegacyPurged, 'value': '1'},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// Test helper: removes legacy default rows from memory when simulating a v1 -> v2 upgrade
+  /// while preserving user-created tasks.
+  void runLegacyPurgeInMemoryForTest({bool force = false}) {
+    if (!inMemoryOnly || (_memLegacyPurged && !force)) return;
+    _memTasks.removeWhere((t) {
+      final isLegacy = legacyDefaultTaskIds.contains(t.id) ||
+          legacyDefaultTaskTitles.contains(t.title);
+      if (isLegacy) {
+        _pendingLegacyAlarmPurge.add({'id': t.id, 'title': t.title});
+      }
+      return isLegacy;
+    });
+    _memReminders.removeWhere((r) {
+      final id = (r['id'] ?? '').toString();
+      final title = (r['title'] ?? '').toString();
+      return legacyDefaultReminderIds.contains(id) ||
+          legacyDefaultReminderTitles.contains(title);
+    });
+    _memLegacyPurged = true;
+  }
+
+  /// Initializes storage cleanly with ZERO auto-seeded tasks, routines, or reminders.
+  Future<void> initialize() async {
+    if (inMemoryOnly) {
+      runLegacyPurgeInMemoryForTest();
+      return;
+    }
+    await _database();
+  }
+
+  /// Kept as an alias so existing callers compile cleanly; never seeds defaults.
+  Future<void> initializeAndSeed() => initialize();
+
+  // ------------------------------------------------------------------
+  // TASKS CRUD
+  // ------------------------------------------------------------------
+  ScheduledTask _taskFromRow(Map<String, dynamic> row) {
+    return ScheduledTask(
+      id: row['id'] as String,
+      title: row['title'] as String,
+      description: (row['description'] as String?) ?? '',
+      triggerType: (row['trigger_type'] as String?) ?? 'time',
+      scheduleType: (row['schedule_type'] as String?) ?? 'daily',
+      cronExpression: row['cron_expression'] as String?,
+      timeOfDay: row['time_of_day'] as String?,
+      dayOfWeek: row['day_of_week'] as String?,
+      eventType: row['event_type'] as String?,
+      isActive: (row['is_active'] as int? ?? 1) == 1,
+      isCompleted: (row['is_completed'] as int? ?? 0) == 1,
+      completedAt: row['completed_at'] != null
+          ? DateTime.tryParse(row['completed_at'] as String)
+          : null,
+      taskType: (row['task_type'] as String?) ?? 'automation',
+      lastRun: row['last_run'] != null ? DateTime.tryParse(row['last_run'] as String) : null,
+      nextRun: row['next_run'] != null ? DateTime.tryParse(row['next_run'] as String) : null,
+    );
+  }
+
+  Future<void> _recordTaskAudit({
+    required String taskId,
+    required String title,
+    required String action,
+    required String caller,
+    String? reason,
+  }) async {
+    final nowIso = DateTime.now().toIso8601String();
+    DiagnosticLogService.instance.log(
+      'TASK_DB',
+      '$action "$title" ($taskId) by $caller${reason != null && reason.isNotEmpty ? ' [$reason]' : ''}',
+    );
+    if (inMemoryOnly) {
+      _memAuditLogs.insert(0, {
+        'id': _memAuditLogs.length + 1,
+        'task_id': taskId,
+        'title': title,
+        'action': action,
+        'caller': caller,
+        'reason': reason ?? '',
+        'timestamp': nowIso,
+      });
+      if (_memAuditLogs.length > 200) _memAuditLogs.removeLast();
+      return;
+    }
+    try {
+      final db = await _database();
+      await db.insert('task_audit_log', {
+        'task_id': taskId,
+        'title': title,
+        'action': action,
+        'caller': caller,
+        'reason': reason ?? '',
+        'timestamp': nowIso,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> recordTaskAuditEvent({
+    required String taskId,
+    required String title,
+    required String action,
+    required String caller,
+    String? reason,
+  }) =>
+      _recordTaskAudit(
+        taskId: taskId,
+        title: title,
+        action: action,
+        caller: caller,
+        reason: reason,
+      );
+
+  Future<List<Map<String, dynamic>>> listTaskAuditLogs({int limit = 100}) async {
+    await initializeAndSeed();
+    if (inMemoryOnly) {
+      return List<Map<String, dynamic>>.from(_memAuditLogs.take(limit));
+    }
+    final db = await _database();
+    return db.query(
+      'task_audit_log',
+      orderBy: 'id DESC',
+      limit: limit,
+    );
+  }
+
+  Future<List<ScheduledTask>> listTasks({String? status}) async {
+    await initializeAndSeed();
+    if (inMemoryOnly) {
+      if (status == 'active') {
+        return _memTasks.where((t) => t.isActive && !t.isCompleted).toList();
+      }
+      if (status == 'paused') {
+        return _memTasks.where((t) => !t.isActive && !t.isCompleted).toList();
+      }
+      if (status == 'completed') {
+        return _memTasks.where((t) => t.isCompleted).toList();
+      }
+      return List.unmodifiable(_memTasks);
+    }
+
+    final db = await _database();
+    String? where;
+    if (status == 'active') where = 'is_active = 1 AND is_completed = 0';
+    if (status == 'paused') where = 'is_active = 0 AND is_completed = 0';
+    if (status == 'completed') where = 'is_completed = 1';
+
+    final rows = await db.query(
+      'tasks',
+      where: where,
+      orderBy: 'is_completed ASC, created_at DESC',
+    );
+    return rows.map(_taskFromRow).toList();
+  }
+
+  Future<ScheduledTask?> getTask(String taskId) async {
+    await initializeAndSeed();
+    if (inMemoryOnly) {
+      for (final t in _memTasks) {
+        if (t.id == taskId) return t;
+      }
+      return null;
+    }
+    final db = await _database();
+    final rows = await db.query('tasks', where: 'id = ?', whereArgs: [taskId], limit: 1);
+    return rows.isEmpty ? null : _taskFromRow(rows.first);
+  }
+
+  Future<ScheduledTask> createTask({
+    required String title,
+    String description = '',
+    String triggerType = 'time',
+    String scheduleType = 'daily',
+    String? timeOfDay = '08:30',
+    String? dayOfWeek,
+    String? cronExpression,
+    String? eventType,
+    String taskType = 'automation',
+    bool isActive = true,
+    String caller = 'user',
+    String? reason,
+  }) async {
+    await initializeAndSeed();
+    final id = 'task_${_uuid.v4().substring(0, 8)}';
+    final nowIso = DateTime.now().toIso8601String();
+    final effectiveTime =
+        triggerType == 'time' ? (timeOfDay ?? '08:30') : null;
+
+    if (inMemoryOnly) {
+      final created = ScheduledTask(
+        id: id,
+        title: title,
+        description: description,
+        triggerType: triggerType,
+        scheduleType: scheduleType,
+        timeOfDay: effectiveTime,
+        dayOfWeek: dayOfWeek,
+        cronExpression: cronExpression,
+        eventType: eventType,
+        taskType: taskType,
+        isActive: isActive,
+        nextRun: DateTime.now(),
+      );
+      _memTasks.insert(0, created);
+      await _recordTaskAudit(
+        taskId: id,
+        title: title,
+        action: 'create',
+        caller: caller,
+        reason: reason ?? scheduleType,
+      );
+      return created;
+    }
+
+    final db = await _database();
+    final row = {
+      'id': id,
+      'title': title,
+      'description': description,
+      'trigger_type': triggerType,
+      'schedule_type': scheduleType,
+      'cron_expression': cronExpression,
+      'time_of_day': effectiveTime,
+      'day_of_week': dayOfWeek,
+      'event_type': eventType,
+      'is_active': isActive ? 1 : 0,
+      'is_completed': 0,
+      'completed_at': null,
+      'task_type': taskType,
+      'last_run': null,
+      'next_run': nowIso,
+      'created_at': nowIso,
+    };
+    await db.insert('tasks', row);
+    await _recordTaskAudit(
+      taskId: id,
+      title: title,
+      action: 'create',
+      caller: caller,
+      reason: reason ?? scheduleType,
+    );
+    return _taskFromRow(row);
+  }
+
+  Future<ScheduledTask?> updateTask({
+    required String taskId,
+    String? title,
+    String? description,
+    String? timeOfDay,
+    String? scheduleType,
+    String? dayOfWeek,
+    String? cronExpression,
+    bool? isActive,
+    bool? isCompleted,
+    DateTime? completedAt,
+    String caller = 'user',
+    String? reason,
+  }) async {
+    final existing = await getTask(taskId);
+    if (existing == null) return null;
+
+    final updated = existing.copyWith(
+      title: title,
+      description: description,
+      timeOfDay: timeOfDay,
+      scheduleType: scheduleType,
+      dayOfWeek: dayOfWeek,
+      cronExpression: cronExpression,
+      isActive: isActive,
+      isCompleted: isCompleted,
+      completedAt: completedAt,
+    );
+
+    if (inMemoryOnly) {
+      final idx = _memTasks.indexWhere((t) => t.id == taskId);
+      if (idx != -1) _memTasks[idx] = updated;
+      await _recordTaskAudit(
+        taskId: taskId,
+        title: updated.title,
+        action: 'update',
+        caller: caller,
+        reason: reason,
+      );
+      return updated;
+    }
+
+    final db = await _database();
+    await db.update(
+      'tasks',
+      {
+        'title': updated.title,
+        'description': updated.description,
+        'time_of_day': updated.timeOfDay,
+        'schedule_type': updated.scheduleType,
+        'day_of_week': updated.dayOfWeek,
+        'cron_expression': updated.cronExpression,
+        'is_active': updated.isActive ? 1 : 0,
+        'is_completed': updated.isCompleted ? 1 : 0,
+        'completed_at': updated.completedAt?.toIso8601String(),
+      },
+      where: 'id = ?',
+      whereArgs: [taskId],
+    );
+    await _recordTaskAudit(
+      taskId: taskId,
+      title: updated.title,
+      action: 'update',
+      caller: caller,
+      reason: reason,
+    );
+    return updated;
+  }
+
+  Future<bool?> toggleTask(String taskId, {String caller = 'user'}) async {
+    final existing = await getTask(taskId);
+    if (existing == null) return null;
+    final next = !existing.isActive;
+    await updateTask(
+      taskId: taskId,
+      isActive: next,
+      isCompleted: next ? false : existing.isCompleted,
+      caller: caller,
+      reason: next ? 'resumed' : 'paused',
+    );
+    return next;
+  }
+
+  Future<void> markTaskRan(String taskId, {String caller = 'scheduler'}) async {
+    final existing = await getTask(taskId);
+    final now = DateTime.now();
+    if (inMemoryOnly) {
+      final idx = _memTasks.indexWhere((t) => t.id == taskId);
+      if (idx != -1) _memTasks[idx] = _memTasks[idx].copyWith(lastRun: now);
+      await _recordTaskAudit(
+        taskId: taskId,
+        title: existing?.title ?? taskId,
+        action: 'run',
+        caller: caller,
+      );
+      return;
+    }
+    final db = await _database();
+    await db.update(
+      'tasks',
+      {'last_run': now.toIso8601String()},
+      where: 'id = ?',
+      whereArgs: [taskId],
+    );
+    await _recordTaskAudit(
+      taskId: taskId,
+      title: existing?.title ?? taskId,
+      action: 'run',
+      caller: caller,
+    );
+  }
+
+  Future<void> markTaskCompleted(
+    String taskId, {
+    String caller = 'scheduler',
+    String? reason,
+  }) async {
+    final existing = await getTask(taskId);
+    if (existing == null) return;
+    final now = DateTime.now();
+    if (inMemoryOnly) {
+      final idx = _memTasks.indexWhere((t) => t.id == taskId);
+      if (idx != -1) {
+        _memTasks[idx] = _memTasks[idx].copyWith(
+          isActive: false,
+          isCompleted: true,
+          completedAt: now,
+          lastRun: now,
+        );
+      }
+      await _recordTaskAudit(
+        taskId: taskId,
+        title: existing.title,
+        action: 'complete',
+        caller: caller,
+        reason: reason ?? 'Moved to Completed',
+      );
+      return;
+    }
+    final db = await _database();
+    await db.update(
+      'tasks',
+      {
+        'is_active': 0,
+        'is_completed': 1,
+        'completed_at': now.toIso8601String(),
+        'last_run': now.toIso8601String(),
+      },
+      where: 'id = ?',
+      whereArgs: [taskId],
+    );
+    await _recordTaskAudit(
+      taskId: taskId,
+      title: existing.title,
+      action: 'complete',
+      caller: caller,
+      reason: reason ?? 'Moved to Completed',
+    );
+  }
+
+  Future<bool> deleteTask(
+    String taskId, {
+    String caller = 'user',
+    String? reason,
+  }) async {
+    final existing = await getTask(taskId);
+    if (inMemoryOnly) {
+      final before = _memTasks.length;
+      _memTasks.removeWhere((t) => t.id == taskId);
+      final removed = _memTasks.length < before;
+      if (removed) {
+        await _recordTaskAudit(
+          taskId: taskId,
+          title: existing?.title ?? taskId,
+          action: 'delete',
+          caller: caller,
+          reason: reason,
+        );
+      }
+      return removed;
+    }
+    final db = await _database();
+    final count = await db.delete('tasks', where: 'id = ?', whereArgs: [taskId]);
+    if (count > 0) {
+      await _recordTaskAudit(
+        taskId: taskId,
+        title: existing?.title ?? taskId,
+        action: 'delete',
+        caller: caller,
+        reason: reason,
+      );
+    }
+    return count > 0;
+  }
+
+  // ------------------------------------------------------------------
+  // REMINDERS CRUD
+  // ------------------------------------------------------------------
+  Future<List<Map<String, dynamic>>> listReminders({bool includeCompleted = false}) async {
+    await initializeAndSeed();
+    if (inMemoryOnly) {
+      return _memReminders
+          .where((r) => includeCompleted || r['is_completed'] != true)
+          .map((r) => Map<String, dynamic>.from(r))
+          .toList();
+    }
+    final db = await _database();
+    final rows = await db.query(
+      'reminders',
+      where: includeCompleted ? null : 'is_completed = 0',
+      orderBy: 'created_at DESC',
+    );
+    return rows
+        .map((r) => {
+              'id': r['id'],
+              'title': r['title'],
+              'due_date': r['due_date'] ?? 'Upcoming',
+              'is_completed': (r['is_completed'] as int? ?? 0) == 1,
+              'created_at': r['created_at'],
+            })
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> createReminder({
+    required String title,
+    String? dueDate,
+  }) async {
+    await initializeAndSeed();
+    final id = 'rem_${_uuid.v4().substring(0, 8)}';
+    final nowIso = DateTime.now().toIso8601String();
+    final due = dueDate?.trim().isNotEmpty == true ? dueDate!.trim() : 'Today';
+
+    if (inMemoryOnly) {
+      final item = {
+        'id': id,
+        'title': title,
+        'due_date': due,
+        'is_completed': false,
+        'created_at': nowIso,
+      };
+      _memReminders.insert(0, item);
+      return {'status': 'created', 'reminder': item};
+    }
+
+    final db = await _database();
+    await db.insert('reminders', {
+      'id': id,
+      'title': title,
+      'due_date': due,
+      'is_completed': 0,
+      'created_at': nowIso,
+    });
+    return {
+      'status': 'created',
+      'reminder': {
+        'id': id,
+        'title': title,
+        'due_date': due,
+        'is_completed': false,
+        'created_at': nowIso,
+      },
+    };
+  }
+
+  Future<bool> deleteReminder(String reminderId) async {
+    if (inMemoryOnly) {
+      final before = _memReminders.length;
+      _memReminders.removeWhere((r) => r['id'] == reminderId);
+      return _memReminders.length < before;
+    }
+    final db = await _database();
+    final count = await db.delete('reminders', where: 'id = ?', whereArgs: [reminderId]);
+    return count > 0;
+  }
+
+  // ------------------------------------------------------------------
+  // CONVERSATIONS & MESSAGES
+  // ------------------------------------------------------------------
+  Future<List<ConversationSummary>> listConversations() async {
+    await initializeAndSeed();
+    if (inMemoryOnly) {
+      return _memConversations
+          .map((c) => ConversationSummary(
+                id: c['id'] as String,
+                title: c['title'] as String,
+                lastMessage: c['last_message'] as String?,
+                messageCount: c['message_count'] as int? ?? 0,
+                createdAt: DateTime.parse(c['created_at'] as String),
+                updatedAt: DateTime.parse(c['updated_at'] as String),
+              ))
+          .toList();
+    }
+    final db = await _database();
+    final rows = await db.query('conversations', orderBy: 'updated_at DESC');
+    return rows
+        .map((r) => ConversationSummary(
+              id: r['id'] as String,
+              title: (r['title'] as String?) ?? 'New Chat',
+              lastMessage: r['last_message'] as String?,
+              messageCount: (r['message_count'] as int?) ?? 0,
+              createdAt: DateTime.tryParse((r['created_at'] as String?) ?? '') ??
+                  DateTime.now(),
+              updatedAt: DateTime.tryParse((r['updated_at'] as String?) ?? '') ??
+                  DateTime.now(),
+            ))
+        .toList();
+  }
+
+  Future<ConversationSummary> createConversation({String title = 'New Chat'}) async {
+    await initializeAndSeed();
+    final id = 'conv_${_uuid.v4().substring(0, 10)}';
+    final now = DateTime.now();
+    final nowIso = now.toIso8601String();
+
+    if (inMemoryOnly) {
+      _memConversations.insert(0, {
+        'id': id,
+        'title': title,
+        'last_message': null,
+        'message_count': 0,
+        'created_at': nowIso,
+        'updated_at': nowIso,
+      });
+      return ConversationSummary(
+        id: id,
+        title: title,
+        messageCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      );
+    }
+
+    final db = await _database();
+    await db.insert('conversations', {
+      'id': id,
+      'title': title,
+      'last_message': null,
+      'message_count': 0,
+      'created_at': nowIso,
+      'updated_at': nowIso,
+    });
+    return ConversationSummary(
+      id: id,
+      title: title,
+      messageCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    );
+  }
+
+  Future<String> ensureConversation(String? conversationId, {String title = 'New Chat'}) async {
+    if (conversationId != null && conversationId.isNotEmpty) {
+      if (inMemoryOnly) {
+        if (_memConversations.any((c) => c['id'] == conversationId)) {
+          return conversationId;
+        }
+      } else {
+        final db = await _database();
+        final rows = await db.query(
+          'conversations',
+          columns: ['id'],
+          where: 'id = ?',
+          whereArgs: [conversationId],
+          limit: 1,
+        );
+        if (rows.isNotEmpty) return conversationId;
+      }
+    }
+    final created = await createConversation(title: title);
+    return created.id;
+  }
+
+  Future<List<ChatMessage>> getConversationMessages(String conversationId) async {
+    await initializeAndSeed();
+    if (inMemoryOnly) {
+      return _memMessages
+          .where((m) => m['conversation_id'] == conversationId)
+          .map(_messageFromRow)
+          .toList();
+    }
+    final db = await _database();
+    final rows = await db.query(
+      'messages',
+      where: 'conversation_id = ?',
+      whereArgs: [conversationId],
+      orderBy: 'timestamp ASC',
+    );
+    return rows.map(_messageFromRow).toList();
+  }
+
+  ChatMessage _messageFromRow(Map<String, dynamic> r) {
+    final toolJson = r['tool_calls_json'] as String?;
+    final confJson = r['confirmation_json'] as String?;
+    final actionRaw = r['action_json'] as String?;
+    Map<String, dynamic>? actionMap;
+    if (actionRaw != null && actionRaw.isNotEmpty) {
+      try {
+        actionMap = Map<String, dynamic>.from(jsonDecode(actionRaw) as Map);
+      } catch (_) {}
+    }
+    return ChatMessage(
+      id: r['id'] as String,
+      text: r['content'] as String,
+      isUser: (r['is_user'] as int? ?? 0) == 1,
+      isVoice: (r['is_voice'] as int? ?? 0) == 1,
+      timestamp:
+          DateTime.tryParse((r['timestamp'] as String?) ?? '') ?? DateTime.now(),
+      toolCalls: toolJson != null && toolJson.isNotEmpty
+          ? List<String>.from(jsonDecode(toolJson) as List)
+          : null,
+      confirmation: confJson != null && confJson.isNotEmpty
+          ? ActionConfirmation.fromJson(
+              Map<String, dynamic>.from(jsonDecode(confJson) as Map),
+            )
+          : null,
+      actionType: actionMap?['action_type']?.toString(),
+      actionLabel: actionMap?['action_label']?.toString(),
+      secondaryActionType: actionMap?['secondary_action_type']?.toString(),
+      secondaryActionLabel: actionMap?['secondary_action_label']?.toString(),
+      actionPayload: actionMap?['action_payload'] is Map
+          ? Map<String, dynamic>.from(actionMap!['action_payload'] as Map)
+          : null,
+    );
+  }
+
+  Future<void> addMessage({
+    required String conversationId,
+    required ChatMessage message,
+  }) async {
+    await initializeAndSeed();
+    final nowIso = message.timestamp.toIso8601String();
+    final toolJson =
+        message.toolCalls != null ? jsonEncode(message.toolCalls) : null;
+    final confJson =
+        message.confirmation != null ? jsonEncode(message.confirmation!.toJson()) : null;
+    final hasAction = message.actionType != null ||
+        message.secondaryActionType != null ||
+        message.actionPayload != null;
+    final actionJson = hasAction
+        ? jsonEncode({
+            if (message.actionType != null) 'action_type': message.actionType,
+            if (message.actionLabel != null) 'action_label': message.actionLabel,
+            if (message.secondaryActionType != null)
+              'secondary_action_type': message.secondaryActionType,
+            if (message.secondaryActionLabel != null)
+              'secondary_action_label': message.secondaryActionLabel,
+            if (message.actionPayload != null)
+              'action_payload': message.actionPayload,
+          })
+        : null;
+
+    if (inMemoryOnly) {
+      _memMessages.add({
+        'id': message.id,
+        'conversation_id': conversationId,
+        'is_user': message.isUser ? 1 : 0,
+        'content': message.text,
+        'tool_calls_json': toolJson,
+        'confirmation_json': confJson,
+        'action_json': actionJson,
+        'is_voice': message.isVoice ? 1 : 0,
+        'timestamp': nowIso,
+      });
+      final idx = _memConversations.indexWhere((c) => c['id'] == conversationId);
+      if (idx != -1) {
+        final c = _memConversations[idx];
+        final prevCount = (c['message_count'] as int? ?? 0);
+        c['last_message'] = message.text;
+        c['message_count'] = prevCount + 1;
+        c['updated_at'] = nowIso;
+        if (message.isUser && prevCount == 0 && (c['title'] == 'New Chat')) {
+          c['title'] = message.text.length > 36
+              ? '${message.text.substring(0, 36)}...'
+              : message.text;
+        }
+      }
+      return;
+    }
+
+    final db = await _database();
+      await db.insert(
+        'messages',
+        {
+          'id': message.id,
+          'conversation_id': conversationId,
+          'is_user': message.isUser ? 1 : 0,
+          'content': message.text,
+          'tool_calls_json': toolJson,
+          'confirmation_json': confJson,
+          'action_json': actionJson,
+          'is_voice': message.isVoice ? 1 : 0,
+          'timestamp': nowIso,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+
+    final convRows = await db.query(
+      'conversations',
+      where: 'id = ?',
+      whereArgs: [conversationId],
+      limit: 1,
+    );
+    if (convRows.isNotEmpty) {
+      final conv = convRows.first;
+      final prevCount = (conv['message_count'] as int?) ?? 0;
+      String nextTitle = (conv['title'] as String?) ?? 'New Chat';
+      if (message.isUser && prevCount == 0 && nextTitle == 'New Chat') {
+        nextTitle = message.text.length > 36
+            ? '${message.text.substring(0, 36)}...'
+            : message.text;
+      }
+      await db.update(
+        'conversations',
+        {
+          'title': nextTitle,
+          'last_message': message.text,
+          'message_count': prevCount + 1,
+          'updated_at': nowIso,
+        },
+        where: 'id = ?',
+        whereArgs: [conversationId],
+      );
+    }
+  }
+
+  /// Appends a system/assistant message (such as a fired reminder record) into
+  /// the active conversation so it appears directly in Chat when opened.
+  Future<String> appendSystemChatMessage({
+    required String text,
+    String? preferredConversationId,
+  }) async {
+    await initializeAndSeed();
+    String? convId = preferredConversationId;
+    if ((convId == null || convId.isEmpty) && !inMemoryOnly) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        convId = prefs.getString('iky_active_conversation_id');
+      } catch (_) {}
+    }
+    if ((convId == null || convId.isEmpty)) {
+      final existing = await listConversations();
+      if (existing.isNotEmpty) {
+        convId = existing.first.id;
+      }
+    }
+    final ensuredId = await ensureConversation(convId);
+    if (!inMemoryOnly) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('iky_active_conversation_id', ensuredId);
+      } catch (_) {}
+    }
+    final msg = ChatMessage(
+      id: 'rem_msg_${_uuid.v4().substring(0, 10)}',
+      text: text,
+      isUser: false,
+      timestamp: DateTime.now(),
+    );
+    await addMessage(conversationId: ensuredId, message: msg);
+    return ensuredId;
+  }
+
+  Future<void> updateMessageConfirmation(
+      String messageId, ActionConfirmation confirmation) async {
+    final confJson = jsonEncode(confirmation.toJson());
+    if (inMemoryOnly) {
+      final idx = _memMessages.indexWhere((m) => m['id'] == messageId);
+      if (idx != -1) _memMessages[idx]['confirmation_json'] = confJson;
+      return;
+    }
+    final db = await _database();
+    await db.update(
+      'messages',
+      {'confirmation_json': confJson},
+      where: 'id = ?',
+      whereArgs: [messageId],
+    );
+  }
+
+  Future<bool> deleteConversation(String conversationId) async {
+    if (inMemoryOnly) {
+      _memMessages.removeWhere((m) => m['conversation_id'] == conversationId);
+      final before = _memConversations.length;
+      _memConversations.removeWhere((c) => c['id'] == conversationId);
+      return _memConversations.length < before;
+    }
+    final db = await _database();
+    await db.delete('messages', where: 'conversation_id = ?', whereArgs: [conversationId]);
+    final deleted =
+        await db.delete('conversations', where: 'id = ?', whereArgs: [conversationId]);
+    return deleted > 0;
+  }
+
+  // ------------------------------------------------------------------
+  // ROLLING SUMMARY & LONG-TERM USER MEMORIES
+  // ------------------------------------------------------------------
+  Future<String> getConversationSummary(String conversationId) async {
+    if (conversationId.trim().isEmpty) return '';
+    await initializeAndSeed();
+    if (inMemoryOnly) {
+      for (final c in _memConversations) {
+        if (c['id'] == conversationId) {
+          return (c['rolling_summary'] ?? '').toString();
+        }
+      }
+      return '';
+    }
+    final db = await _database();
+    final rows = await db.query(
+      'conversations',
+      columns: ['rolling_summary'],
+      where: 'id = ?',
+      whereArgs: [conversationId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return '';
+    return (rows.first['rolling_summary'] ?? '').toString();
+  }
+
+  Future<void> saveConversationSummary(
+    String conversationId,
+    String summary,
+  ) async {
+    if (conversationId.trim().isEmpty) return;
+    final clean = summary.trim();
+    await initializeAndSeed();
+    if (inMemoryOnly) {
+      final idx = _memConversations.indexWhere((c) => c['id'] == conversationId);
+      if (idx != -1) _memConversations[idx]['rolling_summary'] = clean;
+      return;
+    }
+    final db = await _database();
+    await db.update(
+      'conversations',
+      {'rolling_summary': clean},
+      where: 'id = ?',
+      whereArgs: [conversationId],
+    );
+  }
+
+  static Set<String> _tokensFor(String raw) {
+    const stop = {
+      'the',
+      'and',
+      'for',
+      'are',
+      'that',
+      'this',
+      'with',
+      'have',
+      'from',
+      'you',
+      'your',
+      'what',
+      'when',
+      'where',
+      'about',
+      'remember',
+      'prefer',
+      'like',
+      'user',
+    };
+    return raw
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9\s]'), ' ')
+        .split(RegExp(r'\s+'))
+        .where((w) => w.length >= 3 && !stop.contains(w))
+        .toSet();
+  }
+
+  static double _tokenSimilarity(String a, String b) {
+    final ta = _tokensFor(a);
+    final tb = _tokensFor(b);
+    if (ta.isEmpty || tb.isEmpty) {
+      return a.trim().toLowerCase() == b.trim().toLowerCase() ? 1.0 : 0.0;
+    }
+    final inter = ta.intersection(tb).length;
+    final union = ta.union(tb).length;
+    return union == 0 ? 0.0 : inter / union;
+  }
+
+  Future<MemoryItem?> upsertMemory({
+    required String text,
+    String category = MemoryCategory.fact,
+    String source = 'explicit',
+    bool pinned = false,
+    String? updateId,
+    String? explicitKey,
+  }) async {
+    await initializeAndSeed();
+    final cleanText = text.trim();
+    if (cleanText.isEmpty) return null;
+    final normCat = MemoryCategory.normalize(category);
+    final now = DateTime.now();
+
+    final existing = await listMemoryItems();
+    MemoryItem? match;
+    if (updateId != null && updateId.trim().isNotEmpty) {
+      for (final m in existing) {
+        if (m.id == updateId.trim()) {
+          match = m;
+          break;
+        }
+      }
+    }
+    if (match == null && explicitKey != null && explicitKey.trim().isNotEmpty) {
+      final normKey = explicitKey.trim().toLowerCase().replaceAll(' ', '_');
+      for (final m in existing) {
+        if (m.id == normKey) {
+          match = m;
+          break;
+        }
+      }
+    }
+    if (match == null) {
+      for (final m in existing) {
+        if (m.text.toLowerCase() == cleanText.toLowerCase() ||
+            (_tokenSimilarity(m.text, cleanText) >= 0.65 &&
+                (m.category == normCat || source == 'auto'))) {
+          match = m;
+          break;
+        }
+      }
+    }
+
+    final item = match != null
+        ? match.copyWith(
+            text: cleanText,
+            category: normCat,
+            lastUsedAt: now,
+            source: source == 'explicit' ? 'explicit' : match.source,
+            pinned: pinned || match.pinned,
+          )
+        : MemoryItem(
+            id: (explicitKey != null && explicitKey.trim().isNotEmpty)
+                ? explicitKey.trim().toLowerCase().replaceAll(' ', '_')
+                : 'mem_${_uuid.v4().substring(0, 8)}',
+            text: cleanText,
+            category: normCat,
+            createdAt: now,
+            lastUsedAt: now,
+            source: source,
+            pinned: pinned,
+          );
+
+    final row = item.toMap();
+    if (inMemoryOnly) {
+      _memMemories[item.id] = row;
+    } else {
+      final db = await _database();
+      await db.insert('memories', row, conflictAlgorithm: ConflictAlgorithm.replace);
+    }
+    return item;
+  }
+
+  Future<Map<String, dynamic>> setMemory(
+    String key,
+    String value, {
+    String category = 'preference',
+    String source = 'explicit',
+  }) async {
+    final cleanVal = value.trim();
+    final cleanKey = key.trim().toLowerCase().replaceAll(' ', '_');
+    if (cleanKey.isEmpty || cleanVal.isEmpty) {
+      return {'status': 'error', 'message': 'Key and value are required.'};
+    }
+    final saved = await upsertMemory(
+      text: cleanVal,
+      category: category,
+      source: source,
+      explicitKey: cleanKey,
+    );
+    if (saved == null) {
+      return {'status': 'error', 'message': 'Could not save memory.'};
+    }
+    return {'status': 'saved', ...saved.toMap()};
+  }
+
+  Future<List<MemoryItem>> listMemoryItems() async {
+    await initializeAndSeed();
+    if (inMemoryOnly) {
+      final items = _memMemories.values.map(MemoryItem.fromMap).toList();
+      items.sort((a, b) {
+        if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+        return b.lastUsedAt.compareTo(a.lastUsedAt);
+      });
+      return items;
+    }
+    final db = await _database();
+    final rows = await db.query(
+      'memories',
+      orderBy: 'pinned DESC, updated_at DESC',
+    );
+    return rows.map(MemoryItem.fromMap).toList();
+  }
+
+  Future<List<Map<String, dynamic>>> getAllMemories() async {
+    final items = await listMemoryItems();
+    return items.map((m) => m.toMap()).toList();
+  }
+
+  Future<MemoryItem?> getMemoryById(String id) async {
+    final cleanId = id.trim();
+    if (cleanId.isEmpty) return null;
+    if (inMemoryOnly) {
+      final r = _memMemories[cleanId];
+      return r == null ? null : MemoryItem.fromMap(r);
+    }
+    final db = await _database();
+    final rows = await db.query(
+      'memories',
+      where: 'key = ?',
+      whereArgs: [cleanId],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : MemoryItem.fromMap(rows.first);
+  }
+
+  Future<bool> updateMemoryItem({
+    required String id,
+    String? text,
+    String? category,
+    bool? pinned,
+  }) async {
+    final existing = await getMemoryById(id);
+    if (existing == null) return false;
+    final updated = existing.copyWith(
+      text: text?.trim().isNotEmpty == true ? text!.trim() : existing.text,
+      category: category != null
+          ? MemoryCategory.normalize(category)
+          : existing.category,
+      pinned: pinned ?? existing.pinned,
+      lastUsedAt: DateTime.now(),
+    );
+    final row = updated.toMap();
+    if (inMemoryOnly) {
+      _memMemories[updated.id] = row;
+      return true;
+    }
+    final db = await _database();
+    final count = await db.update(
+      'memories',
+      row,
+      where: 'key = ?',
+      whereArgs: [updated.id],
+    );
+    return count > 0;
+  }
+
+  Future<bool> deleteMemory(String idOrKey) async {
+    final clean = idOrKey.trim();
+    if (clean.isEmpty) return false;
+    if (inMemoryOnly) {
+      if (_memMemories.remove(clean) != null) return true;
+      final norm = clean.toLowerCase().replaceAll(' ', '_');
+      return _memMemories.remove(norm) != null;
+    }
+    final db = await _database();
+    var count = await db.delete('memories', where: 'key = ?', whereArgs: [clean]);
+    if (count == 0) {
+      final norm = clean.toLowerCase().replaceAll(' ', '_');
+      count = await db.delete('memories', where: 'key = ?', whereArgs: [norm]);
+    }
+    return count > 0;
+  }
+
+  Future<List<MemoryItem>> forgetMatchingMemories(String query) async {
+    final clean = query.trim().toLowerCase();
+    if (clean.isEmpty) return const [];
+    final all = await listMemoryItems();
+    final qTokens = _tokensFor(clean);
+    final matched = <MemoryItem>[];
+    for (final m in all) {
+      final textLow = m.text.toLowerCase();
+      final mTokens = _tokensFor(textLow);
+      final hit = m.id.toLowerCase() == clean ||
+          textLow.contains(clean) ||
+          (qTokens.isNotEmpty && qTokens.intersection(mTokens).isNotEmpty);
+      if (hit) {
+        final removed = await deleteMemory(m.id);
+        if (removed) matched.add(m);
+      }
+    }
+    return matched;
+  }
+
+  Future<void> forgetAllMemories() async {
+    _memMemories.clear();
+    if (inMemoryOnly) return;
+    final db = await _database();
+    await db.delete('memories');
+  }
+
+  /// Scores stored memories by pinned state, keyword match with [query], and recency,
+  /// returning at most [limit] concise items and updating their `last_used_at`.
+  Future<List<MemoryItem>> retrieveRelevantMemories(
+    String query, {
+    int limit = 10,
+  }) async {
+    final all = await listMemoryItems();
+    if (all.isEmpty) return const [];
+    final qTokens = _tokensFor(query);
+    final qLow = query.trim().toLowerCase();
+
+    final scored = <({MemoryItem item, double score})>[];
+    for (final m in all) {
+      double score = 0;
+      if (m.pinned) score += 100;
+      final mTokens = _tokensFor('${m.text} ${m.category}');
+      final overlap = qTokens.intersection(mTokens).length;
+      score += overlap * 15;
+      if (qLow.length >= 4 && m.text.toLowerCase().contains(qLow)) {
+        score += 20;
+      }
+      // Recency boost up to 10 points (decay over 30 days)
+      final ageHours =
+          DateTime.now().difference(m.lastUsedAt).inHours.clamp(0, 720);
+      score += (720 - ageHours) / 72.0;
+      scored.add((item: m, score: score));
+    }
+
+    scored.sort((a, b) => b.score.compareTo(a.score));
+    final selected = scored.take(limit).map((e) => e.item).toList();
+    final nowIso = DateTime.now().toIso8601String();
+    for (final m in selected) {
+      if (inMemoryOnly) {
+        final cur = _memMemories[m.id];
+        if (cur != null) {
+          cur['last_used_at'] = nowIso;
+          cur['updated_at'] = nowIso;
+        }
+      } else {
+        try {
+          final db = await _database();
+          await db.update(
+            'memories',
+            {'last_used_at': nowIso, 'updated_at': nowIso},
+            where: 'key = ?',
+            whereArgs: [m.id],
+          );
+        } catch (_) {}
+      }
+    }
+    return selected;
+  }
+
+  Future<String> formatMemoriesForPrompt({String query = ''}) async {
+    final mems = await retrieveRelevantMemories(query, limit: 10);
+    if (mems.isEmpty) return '';
+    final lines = [
+      'SAVED USER CONTEXT (use naturally when relevant; never recite unprompted):'
+    ];
+    for (final m in mems) {
+      lines.add('- [${m.category}] ${m.text}');
+    }
+    return lines.join('\n');
+  }
+
+  // ------------------------------------------------------------------
+  // PROCESSED EMAIL IDS (DEDUPLICATION)
+  // ------------------------------------------------------------------
+  Future<bool> isEmailProcessed(String messageId) async {
+    if (messageId.isEmpty) return true;
+    if (inMemoryOnly) return _memProcessedEmails.contains(messageId);
+    final db = await _database();
+    final rows = await db.query(
+      'processed_emails',
+      columns: ['message_id'],
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+      limit: 1,
+    );
+    return rows.isNotEmpty;
+  }
+
+  Future<void> markEmailProcessed(
+    String messageId, {
+    String sender = '',
+    String subject = '',
+  }) async {
+    if (messageId.isEmpty) return;
+    if (inMemoryOnly) {
+      _memProcessedEmails.add(messageId);
+      return;
+    }
+    final db = await _database();
+    await db.insert(
+      'processed_emails',
+      {
+        'message_id': messageId,
+        'processed_at': DateTime.now().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // PENDING SAFETY ACTIONS
+  // ------------------------------------------------------------------
+  Future<ActionConfirmation> createPendingAction({
+    required String actionType,
+    required String title,
+    required String summary,
+    required Map<String, dynamic> payload,
+  }) async {
+    await initializeAndSeed();
+    final actionId = 'act_${_uuid.v4().substring(0, 10)}';
+    final conf = ActionConfirmation(
+      actionId: actionId,
+      actionType: actionType,
+      title: title,
+      summary: summary,
+      payload: payload,
+    );
+    if (inMemoryOnly) {
+      _memPendingActions[actionId] = conf;
+      return conf;
+    }
+    final db = await _database();
+    await db.insert('pending_actions', {
+      'action_id': actionId,
+      'action_type': actionType,
+      'title': title,
+      'summary': summary,
+      'payload_json': jsonEncode(payload),
+      'is_confirmed': 0,
+      'is_cancelled': 0,
+      'created_at': DateTime.now().toIso8601String(),
+    });
+    return conf;
+  }
+
+  Future<ActionConfirmation?> getPendingAction(String actionId) async {
+    if (inMemoryOnly) return _memPendingActions[actionId];
+    final db = await _database();
+    final rows = await db.query(
+      'pending_actions',
+      where: 'action_id = ?',
+      whereArgs: [actionId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final r = rows.first;
+    return ActionConfirmation(
+      actionId: r['action_id'] as String,
+      actionType: r['action_type'] as String,
+      title: r['title'] as String,
+      summary: r['summary'] as String,
+      payload: Map<String, dynamic>.from(
+        jsonDecode(r['payload_json'] as String) as Map,
+      ),
+      isConfirmed: (r['is_confirmed'] as int? ?? 0) == 1,
+      isCancelled: (r['is_cancelled'] as int? ?? 0) == 1,
+    );
+  }
+
+  Future<void> markPendingActionResolved(String actionId, bool confirmed) async {
+    if (inMemoryOnly) {
+      final existing = _memPendingActions[actionId];
+      if (existing != null) {
+        if (confirmed) existing.isConfirmed = true;
+        if (!confirmed) existing.isCancelled = true;
+      }
+      return;
+    }
+    final db = await _database();
+    await db.update(
+      'pending_actions',
+      {
+        'is_confirmed': confirmed ? 1 : 0,
+        'is_cancelled': confirmed ? 0 : 1,
+      },
+      where: 'action_id = ?',
+      whereArgs: [actionId],
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // TRACKED IKY CALENDAR EVENTS
+  // ------------------------------------------------------------------
+  Future<void> updateMessageActionState(
+    String messageId, {
+    String? text,
+    String? actionType,
+    String? actionLabel,
+    String? secondaryActionType,
+    String? secondaryActionLabel,
+    Map<String, dynamic>? actionPayload,
+  }) async {
+    final hasAction = actionType != null ||
+        secondaryActionType != null ||
+        actionPayload != null;
+    final actionJson = hasAction
+        ? jsonEncode({
+            if (actionType != null) 'action_type': actionType,
+            if (actionLabel != null) 'action_label': actionLabel,
+            if (secondaryActionType != null)
+              'secondary_action_type': secondaryActionType,
+            if (secondaryActionLabel != null)
+              'secondary_action_label': secondaryActionLabel,
+            if (actionPayload != null) 'action_payload': actionPayload,
+          })
+        : null;
+    if (inMemoryOnly) {
+      final idx = _memMessages.indexWhere((m) => m['id'] == messageId);
+      if (idx != -1) {
+        if (text != null) _memMessages[idx]['content'] = text;
+        _memMessages[idx]['action_json'] = actionJson;
+      }
+      return;
+    }
+    final db = await _database();
+    await db.update(
+      'messages',
+      {
+        if (text != null) 'content': text,
+        'action_json': actionJson,
+      },
+      where: 'id = ?',
+      whereArgs: [messageId],
+    );
+  }
+
+  Future<void> saveTrackedCalendarEvent(Map<String, dynamic> event) async {
+    await initializeAndSeed();
+    final eventId = (event['event_id'] ?? event['id'] ?? '').toString().trim();
+    if (eventId.isEmpty) return;
+    final row = <String, dynamic>{
+      'event_id': eventId,
+      'calendar_id': (event['calendar_id'] ?? '').toString(),
+      'calendar_name': (event['calendar_name'] ?? '').toString(),
+      'title': (event['title'] ?? 'Untitled Event').toString(),
+      'description': (event['description'] ?? '').toString(),
+      'location': (event['location'] ?? '').toString(),
+      'start_iso': (event['start_iso'] ?? '').toString(),
+      'end_iso': (event['end_iso'] ?? '').toString(),
+      'all_day': (event['all_day'] == true || event['all_day'] == 1) ? 1 : 0,
+      'recurrence': (event['recurrence'] ?? '').toString(),
+      'reminder_minutes': (event['reminder_minutes'] as num?)?.toInt() ?? 10,
+      'created_at':
+          (event['created_at'] ?? DateTime.now().toIso8601String()).toString(),
+    };
+    if (inMemoryOnly) {
+      _memTrackedCalendarEvents[eventId] = row;
+      return;
+    }
+    final db = await _database();
+    await db.insert(
+      'iky_calendar_events',
+      row,
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<Map<String, dynamic>?> getTrackedCalendarEvent(String eventId) async {
+    await initializeAndSeed();
+    if (inMemoryOnly) {
+      final m = _memTrackedCalendarEvents[eventId];
+      return m == null ? null : Map<String, dynamic>.from(m);
+    }
+    final db = await _database();
+    final rows = await db.query(
+      'iky_calendar_events',
+      where: 'event_id = ?',
+      whereArgs: [eventId],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : Map<String, dynamic>.from(rows.first);
+  }
+
+  Future<List<Map<String, dynamic>>> listTrackedCalendarEvents() async {
+    await initializeAndSeed();
+    if (inMemoryOnly) {
+      final list = _memTrackedCalendarEvents.values
+          .map((m) => Map<String, dynamic>.from(m))
+          .toList();
+      list.sort((a, b) => (a['start_iso'] ?? '').toString().compareTo((b['start_iso'] ?? '').toString()));
+      return list;
+    }
+    final db = await _database();
+    final rows = await db.query(
+      'iky_calendar_events',
+      orderBy: 'start_iso ASC',
+    );
+    return rows.map((r) => Map<String, dynamic>.from(r)).toList();
+  }
+
+  Future<bool> deleteTrackedCalendarEvent(String eventId) async {
+    if (inMemoryOnly) {
+      return _memTrackedCalendarEvents.remove(eventId) != null;
+    }
+    final db = await _database();
+    final count = await db.delete(
+      'iky_calendar_events',
+      where: 'event_id = ?',
+      whereArgs: [eventId],
+    );
+    return count > 0;
+  }
+
+  // ------------------------------------------------------------------
+  // TO-DOS (Real To-do List, separate from scheduled Routines)
+  // ------------------------------------------------------------------
+  @visibleForTesting
+  bool failNextTodoWriteForTest = false;
+
+  Future<List<TodoItem>> listTodos({
+    String? bucket,
+    bool? done,
+    String? query,
+  }) async {
+    await initializeAndSeed();
+    List<TodoItem> items;
+    if (inMemoryOnly) {
+      items = List<TodoItem>.from(_memTodos);
+    } else {
+      final db = await _database();
+      final rows = await db.query(
+        'todos',
+        orderBy: 'done ASC, due_date IS NULL ASC, due_date ASC, created_at DESC',
+      );
+      items = rows.map(TodoItem.fromMap).toList();
+    }
+    final now = DateTime.now();
+    if (done != null) {
+      items = items.where((t) => t.done == done).toList();
+    }
+    if (bucket != null && bucket.trim().isNotEmpty) {
+      final b = bucket.trim().toLowerCase();
+      items = items.where((t) => t.bucket(now) == b).toList();
+    }
+    if (query != null && query.trim().isNotEmpty) {
+      final q = query.trim().toLowerCase();
+      items = items
+          .where((t) =>
+              t.title.toLowerCase().contains(q) ||
+              (t.notes ?? '').toLowerCase().contains(q))
+          .toList();
+    }
+    return items;
+  }
+
+  Future<TodoItem?> getTodo(String id) async {
+    await initializeAndSeed();
+    if (inMemoryOnly) {
+      for (final t in _memTodos) {
+        if (t.id == id) return t;
+      }
+      return null;
+    }
+    final db = await _database();
+    final rows = await db.query(
+      'todos',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : TodoItem.fromMap(rows.first);
+  }
+
+  Future<TodoItem?> createTodo({
+    required String title,
+    String? notes,
+    String? dueDate,
+    String? dueTime,
+    bool reminderEnabled = false,
+    String? reminderTime,
+    bool addToCalendar = false,
+    String? calendarId,
+    String? calendarEventId,
+    String caller = 'user',
+  }) async {
+    await initializeAndSeed();
+    if (failNextTodoWriteForTest) {
+      failNextTodoWriteForTest = false;
+      return null;
+    }
+    final cleanTitle = title.trim();
+    if (cleanTitle.isEmpty) return null;
+    final id = 'todo_${_uuid.v4().substring(0, 8)}';
+    final item = TodoItem(
+      id: id,
+      title: cleanTitle,
+      notes: (notes?.trim().isNotEmpty ?? false) ? notes!.trim() : null,
+      dueDate: (dueDate?.trim().isNotEmpty ?? false) ? dueDate!.trim() : null,
+      dueTime: (dueTime?.trim().isNotEmpty ?? false) ? dueTime!.trim() : null,
+      done: false,
+      createdAt: DateTime.now(),
+      reminderEnabled: reminderEnabled,
+      reminderTime: (reminderTime?.trim().isNotEmpty ?? false)
+          ? reminderTime!.trim()
+          : null,
+      addToCalendar: addToCalendar,
+      calendarId: calendarId,
+      calendarEventId: calendarEventId,
+    );
+
+    if (inMemoryOnly) {
+      _memTodos.insert(0, item);
+      await _recordTaskAudit(
+        taskId: id,
+        title: cleanTitle,
+        action: 'create_todo',
+        caller: caller,
+        reason: 'due=${item.dueDate ?? "none"}',
+      );
+      return await getTodo(id);
+    }
+
+    final db = await _database();
+    await db.insert('todos', item.toMap());
+    await _recordTaskAudit(
+      taskId: id,
+      title: cleanTitle,
+      action: 'create_todo',
+      caller: caller,
+      reason: 'due=${item.dueDate ?? "none"}',
+    );
+    return await getTodo(id);
+  }
+
+  Future<TodoItem?> updateTodo(
+    String id, {
+    String? title,
+    String? notes,
+    bool clearNotes = false,
+    String? dueDate,
+    bool clearDueDate = false,
+    String? dueTime,
+    bool clearDueTime = false,
+    bool? done,
+    bool? reminderEnabled,
+    String? reminderTime,
+    bool clearReminderTime = false,
+    bool? addToCalendar,
+    String? calendarId,
+    String? calendarEventId,
+    bool clearCalendarLink = false,
+    String caller = 'user',
+  }) async {
+    await initializeAndSeed();
+    if (failNextTodoWriteForTest) {
+      failNextTodoWriteForTest = false;
+      return null;
+    }
+    final existing = await getTodo(id);
+    if (existing == null) return null;
+    final nextDone = done ?? existing.done;
+    final nextCompletedAt = done == null
+        ? existing.completedAt
+        : (done ? (existing.completedAt ?? DateTime.now()) : null);
+    final updated = existing.copyWith(
+      title: (title != null && title.trim().isNotEmpty) ? title.trim() : null,
+      notes: notes,
+      clearNotes: clearNotes,
+      dueDate: dueDate,
+      clearDueDate: clearDueDate,
+      dueTime: dueTime,
+      clearDueTime: clearDueTime,
+      done: nextDone,
+      completedAt: nextCompletedAt,
+      clearCompletedAt: done == false,
+      reminderEnabled: reminderEnabled,
+      reminderTime: reminderTime,
+      clearReminderTime: clearReminderTime,
+      addToCalendar: addToCalendar,
+      calendarId: calendarId,
+      calendarEventId: calendarEventId,
+      clearCalendarLink: clearCalendarLink,
+    );
+
+    if (inMemoryOnly) {
+      final idx = _memTodos.indexWhere((t) => t.id == id);
+      if (idx != -1) _memTodos[idx] = updated;
+      await _recordTaskAudit(
+        taskId: id,
+        title: updated.title,
+        action: done != null
+            ? (nextDone ? 'complete_todo' : 'reopen_todo')
+            : 'update_todo',
+        caller: caller,
+      );
+      return await getTodo(id);
+    }
+
+    final db = await _database();
+    await db.update('todos', updated.toMap(), where: 'id = ?', whereArgs: [id]);
+    await _recordTaskAudit(
+      taskId: id,
+      title: updated.title,
+      action: done != null
+          ? (nextDone ? 'complete_todo' : 'reopen_todo')
+          : 'update_todo',
+      caller: caller,
+    );
+    return await getTodo(id);
+  }
+
+  Future<bool> deleteTodo(
+    String id, {
+    String caller = 'user',
+    String? reason,
+  }) async {
+    await initializeAndSeed();
+    if (failNextTodoWriteForTest) {
+      failNextTodoWriteForTest = false;
+      return false;
+    }
+    final existing = await getTodo(id);
+    if (existing == null) return false;
+    if (inMemoryOnly) {
+      _memTodos.removeWhere((t) => t.id == id);
+    } else {
+      final db = await _database();
+      await db.delete('todos', where: 'id = ?', whereArgs: [id]);
+    }
+    await _recordTaskAudit(
+      taskId: id,
+      title: existing.title,
+      action: 'delete_todo',
+      caller: caller,
+      reason: reason ?? 'deleted',
+    );
+    return (await getTodo(id)) == null;
+  }
+}

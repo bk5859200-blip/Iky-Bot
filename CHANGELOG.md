@@ -1,0 +1,72 @@
+# Changelog
+
+All notable changes to **Iky** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [2.0.6] - 2026-12-10
+
+### Added
+- **Inline Voice Key Setup Sheet & Personal `-Dev` Build**: Tapping **Alice**, **Lily**, **Sarah**, or **Preview** without an ElevenLabs key opens an inline guide sheet (**"To hear Iky, add your free ElevenLabs key"**) that plays the chosen voice immediately after verification, with a neutral **"Needs key"** badge when unlinked. Updated `scripts/release.ps1 -Dev` to build a single fast arm64 APK (`dist-dev/IkyBot-dev-<version>-arm64-v8a.apk`) with baked local keys that connects Gemini/ElevenLabs on first launch and skips the onboarding key-entry prompts cleanly.
+
+### Fixed
+- **Key Persistence & Removal Protection**: Added per-key retry with backoff on transient Android Keystore read failures in `SecretStoreService`, preserved cached keys instead of dropping connections on read errors, logged key-removal reasons to the hidden diagnostic log, moved **Remove key** / **Disconnect** behind an overflow menu with confirmation dialogs, and ensured Replay Welcome Guide preserves all keys and shows **Connected** + **Change**.
+- **Unlocked Voices & Global Alignment Pass**: Added unified `AppSpacing` and centered button themes, removed all voice lock icons and dimming, tightened the bottom navigation pill bar so **Settings** stays untruncated at `1.3x`, made **Tasks** segmented controls scale cleanly, stacked **Settings → Connections** and **About → App Updates** for up to `1.4x` text scale without letter-by-letter wrapping, merged Home's **Today** and **Today's Routines** sections into one unified **Today** card, wrapped onboarding screens for large-text scrolling, and added tidy Title Case normalization (`ALEX` → `Alex`) while preserving mixed-case names (`McDonald`, `DeShawn`).
+
+## [2.0.5] - 2026-12-09
+
+### Added
+- **Real To-Do List (`To-do | Routines`)**: Added a dedicated encrypted `todos` table (`due_date`, `due_time`, optional notes, optional reminder defaulting to **9:00 AM** configurable in **Settings → Profile → Default To-do Reminder**, optional **"Also add to calendar"**), grouped **Today / Upcoming / No date / Done** views with checkbox completion and swipe delete, unified **Today** overview card on Home, and `add_todo` / `list_todos` / `complete_todo` / `update_todo` / `delete_todo` agent tools.
+- **Truthful Agent Enforcement & Deterministic Fallback**: Every write tool performs post-write read-back verification (`{ok, id, reason}`), created to-dos display an inline chat confirmation card with **View in Tasks** and **Undo**, a deterministic parser/fallback catches missed tool calls, status checks (`"did you add it?"`, `"where can I see it?"`) verify live DB state in the same turn, and a pending-proposal context resolves `"yes"` / `"do it"` directly.
+- **Verified Tool Execution**: Every agent tool (`create_task`, `update_task`, `delete_task`, `create_reminder`, `delete_reminder`, `draft_email`, `send_email`, calendar & memory tools) now returns structured `{ok, id, reason}` results and performs post-write read-back verification so Iky never claims `"Done"` when a write fails.
+- **Native Calendar Writing (`device_calendar`)**: Added `create_calendar_event`, `update_calendar_event`, `delete_calendar_event`, and `list_calendar_events` tools supporting local time zones (`TimeZone.getDefault()`), all-day events, default 10-minute reminders, daily/weekly recurrence, and 12-hour AM/PM formatting.
+- **Writable Calendar Controls & Chat Undo**: Added **Settings → Calendar → Save new events to** writable-calendar picker (skipping holidays/birthdays/read-only calendars), **Open in Calendar** + **Undo** buttons on created calendar messages, **Also add to my calendar** switch on dated routines in **New Routine**, and a **Calendar** filter on the Tasks screen.
+- **Long-Term Memory (Separate from Chat History)**: Encrypted long-term memory (`preference`, `routine`, `person`, `goal`, `fact`) that survives **Clear Chat History**, automatic background fact extraction & rolling summary (~every 6 user turns and on chat end/clear), sensitive-detail filtering/confirmation, keyword/recency/pinned prompt retrieval, **Settings → Memory ("What Iky remembers")** editor with **Learn from my chats** toggle, plus `"what do you remember about me?"` and `"forget <thing>"` commands.
+
+### Fixed
+- **UI & Flow Polish**: Clean non-overlapping Fade-Through tab transitions, inline-updating **App Updates** card (browser opens only from **Download update**), non-truncating `Pronunciation (optional)` label at 1.3x scale, **Replay Welcome Guide** prefilling saved name/pronunciation without wiping data, clean 1-line markdown-stripped **Recent Activity** cards, slim `"Iky is speaking..."` pill above the composer, error-tinted failure messages (never green), and once-per-mute volume hint.
+- **Task & Database Persistence**: Eliminated destructive DB key rotation when Android Keystore reads throw on locked/background isolates (`SecretStoreService.getOrCreateDatabaseKey` now retries and refuses to overwrite existing keys), synchronized concurrent `_database()` initialization, preserved legacy unencrypted databases if migration defers, and avoided deleting user-created routines by title during v1 cleanup.
+- **Email & Delete Confirmation Accuracy**: Propagated real `sendEmailDirect` and DB delete verification status inside `resolveConfirmation` instead of hardcoding `ok: true`.
+
+## [2.0.4] - 2026-12-08
+
+### Added
+- **Bring-Your-Own Keys (`build 205`, Public GitHub Release Edition)**: Removed all bundled vendor API keys from public builds. User Gemini and optional ElevenLabs API keys are verified against vendor endpoints (`ListModels` with `x-goog-api-key` header; minimal ElevenLabs `Hi` TTS check) and stored exclusively in Android Keystore via a unified async accessor shared across UI and background/alarm isolates.
+- **Required Gemini Onboarding Step & Mid-Use Recovery**: Added 3-step Google AI Studio onboarding screen with paste, show/hide eye, soft `AIza`/`AQ.` format warning, privacy notice, and **Fix AI Key** recovery action in Chat if removed or rejected mid-use.
+- **Optional ElevenLabs Voice Key**: Added optional voice key setup with Alice/Lily/Sarah voices locked behind `"Add a voice key to hear Iky"` until verified; text-only mode works quietly with standard notification sounds.
+- **Guided Email Without Google Sign-In**: Hid `"Continue with Google"` and `"Use my Google Calendar"` on public builds (`GOOGLE_WEB_CLIENT_ID` empty), added guided 3-step Gmail App Password flow (2-Step Verification link, App Passwords link, IMAP verification with specific plain-language error guidance + Gmail IMAP link), plus `"Other email provider"` custom IMAP/SMTP setup and clickable **Connect Email** prompt in Chat when unlinked.
+- **Settings → Connections & Security Hardening**: Unified **Connections** card (AI with masked key + Change/Remove, Voice with masked key + Add/Change/Remove, Email Connect/Disconnect, Calendar Allow/Refresh); SQLCipher database encryption (`sqflite_sqlcipher`), hardened `AndroidManifest.xml` (`allowBackup="false"`, `usesCleartextTraffic="false"`, `exported="false"` on Iky receivers/services), redacting `SafeLogger`, 30s App Lock timeout, `FLAG_SECURE` recent-apps cover, plain-language **What Iky shares** sheet, and **Delete all my data** full wipe.
+- **Token-Free GitHub Releases Updater**: Added automatic GitHub Releases check (`bk5859200-blip/Iky-Bot`, zero auth tokens, 6h cache, silent 24h launch check), semantic version compare, `device_info_plus` ABI APK matching (`arm64-v8a` / `armeabi-v7a`), `SHA256SUMS.txt` checksum copy, browser download install hint, Home dismissible update banner, and Settings tab indicator dot.
+- **Repository & Release Guards**: Added `.gitleaks.toml`, pre-commit hook (`scripts/hooks/pre-commit`), CI `gitleaks` history scan job, `SECURITY.md`, Dependabot, and public-by-default split-ABI build + APK binary secret scanner in `scripts/release.ps1`.
+
+## [2.0.3] - 2026-12-07
+
+### Added
+- Editable profile name (`1..24` Unicode characters) and optional spoken pronunciation with live **Hear it** preview and automatic TTS cache invalidation.
+- Native `WRITE_CALENDAR` + `READ_CALENDAR` permission flow with permanent-denial detection, resume auto-refresh, and Google Calendar REST fallback.
+- SQLite WAL mode, `busy_timeout`, `task_audit_log` mutation auditing, and a **Completed** task filter preserving fired one-time reminders.
+
+### Fixed
+- Preserved full Gemini response parts (`thoughtSignature` and `functionCall.id`) on multi-turn tool calls, resolving HTTP 400 errors on email summaries.
+- Removed personal defaults so onboarding and Replay Welcome Guide start empty.
+
+## [2.0.2] - 2026-12-06
+
+### Added
+- Startup `ListModels` discovery to select and cache the fastest available Flash/Flash-Lite model with `thinkingBudget: 0` and streaming SSE replies.
+- Google Sign-In flow alongside App Password support, 12-hour AM/PM default formatting, dark theme, and 7-tap hidden diagnostic log.
+
+## [2.0.1] - 2026-12-06
+
+### Added
+- Curated ElevenLabs voice synthesis (`eleven_turbo_v2_5`) with sentence splitting, early playback, speech normalization, and per-sentence MP3 caching.
+
+### Removed
+- Removed system/phone TTS fallback (`flutter_tts`).
+
+## [2.0.0] - 2026-12-05
+
+### Changed
+- Rebuilt Iky as a 100% standalone Flutter + Dart Android application without requiring a Python backend.

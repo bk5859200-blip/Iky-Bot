@@ -1,0 +1,85 @@
+name: iky_bot
+description: "Iky - Personal AI Assistant on Android."
+publish_to: 'none'
+version: 2.0.6+207
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  provider: ^6.1.2
+  http: ^1.2.2
+  intl: ^0.20.2
+  uuid: ^4.5.1
+  crypto: ^3.0.6
+  sqflite: ^2.4.1
+  sqflite_sqlcipher: ^3.4.0
+  path: ^1.9.0
+  path_provider: ^2.1.5
+  shared_preferences: ^2.3.3
+  flutter_secure_storage: ^9.2.2
+  flutter_local_notifications: ^18.0.1
+  timezone: ^0.9.4
+  workmanager: ^0.10.10
+  android_alarm_manager_plus: ^4.0.6
+  device_calendar: ^4.3.3
+  enough_mail: ^2.1.7
+  audioplayers: ^6.1.0
+  speech_to_text: ^7.3.0
+  flutter_animate: ^4.5.2
+  flutter_markdown: ^0.7.6
+  local_auth: ^2.3.0
+  permission_handler: ^11.3.1
+  quick_actions: ^1.1.0
+  url_launcher: ^6.3.1
+  google_sign_in: ^6.2.2
+  package_info_plus: ^8.1.2
+  device_info_plus: ^11.2.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+  flutter_launcher_icons: ^0.14.3
+  flutter_native_splash: ^2.4.4
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icon/iky_badge.png
+    - assets/icon/iky_logo.png
+  fonts:
+    - family: Poppins
+      fonts:
+        - asset: assets/fonts/Poppins-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/Poppins-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Poppins-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Poppins-Bold.ttf
+          weight: 700
+
+flutter_launcher_icons:
+  android: true
+  ios: false
+  image_path: "assets/icon/iky_logo.png"
+  adaptive_icon_background: "#141414"
+  adaptive_icon_foreground: "assets/icon/iky_foreground.png"
+  adaptive_icon_monochrome: "assets/icon/iky_monochrome.png"
+  remove_alpha_ios: true
+
+flutter_native_splash:
+  color: "#F9F7F1"
+  color_dark: "#121315"
+  image: "assets/icon/iky_badge.png"
+  android_12:
+    color: "#F9F7F1"
+    color_dark: "#121315"
+    image: "assets/icon/iky_badge.png"
+    icon_background_color: "#141414"
+    icon_background_color_dark: "#141414"
+  ios: false
+  web: false
