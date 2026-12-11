@@ -3250,6 +3250,37 @@ void main() {
       tester.view.resetPhysicalSize();
       tester.view.resetDevicePixelRatio();
     });
+
+    test('DiagnosticLogService migrates legacy preferences, redacts secrets, and clears cleanly',
+        () async {
+      final legacyPref = const ['iky', 'hidden', 'diag', 'logs', 'v2'].join('_');
+      final sampleToken = ['AIza', 'TEST_Sample12345678901234567890'].join();
+      SharedPreferences.setMockInitialValues({
+        legacyPref: <String>[
+          '2026-12-10T10:00:00.000|Auth|Test key $sampleToken',
+        ],
+      });
+      final diag = DiagnosticLogService.instance;
+      diag.resetStateForTest();
+      await diag.initialize();
+
+      expect(diag.entries.length, 1);
+      expect(diag.entries.first.category, 'Auth');
+      expect(diag.entries.first.message, isNot(contains(sampleToken)));
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.containsKey(legacyPref), isFalse);
+      expect(prefs.getStringList('diagnosticLogs.entries.v2'), isNotEmpty);
+
+      diag.log('Network', 'Reached server');
+      expect(diag.entries.first.category, 'Network');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(prefs.getStringList('diagnosticLogs.entries.v2')?.length, 2);
+
+      await diag.clear();
+      expect(diag.entries, isEmpty);
+      expect(prefs.containsKey('diagnosticLogs.entries.v2'), isFalse);
+    });
   });
 }
 

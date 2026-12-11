@@ -1,0 +1,4 @@
+# Narrow documented exception for immutable historical commit 5a3a20c:
+# _prefKey in diagnostic_log_service.dart was a SharedPreferences preference identifier (false positive for generic-api-key),
+# replaced with _diagnosticLogsPreference in the follow-up commit while preserving immutable Git history.
+5a3a20c455d3385fee05beb40156b0ccafe059bf:app/lib/services/diagnostic_log_service.dart:generic-api-key:27
